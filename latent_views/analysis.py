@@ -339,8 +339,9 @@ def divergence(ds: Dataset, max_pos: int) -> np.ndarray:
 
 def regions(X: np.ndarray, set_ids: np.ndarray, coords: np.ndarray | None = None) -> dict:
     """Per set (in order of first appearance): "centroid" (mean of its points in coords, by default the 3-D PCA of
-    X), "spread" (RMS distance to its centroid in the full space), "nearest" ([[set, distance]] for the 3 nearest
-    other sets by centroid distance in the full space after normalize)."""
+    X), "spread" (RMS distance to its centroid in the full space), "others" ([[set, distance]] for every other set,
+    nearest first, by centroid distance in the full space after normalize; the map recomputes the nearest among the
+    sets it shows), "nearest" (the first 3 of "others")."""
     set_ids = np.asarray(set_ids)
     if coords is None:
         coords = pca(X, 3)[0]
@@ -357,8 +358,9 @@ def regions(X: np.ndarray, set_ids: np.ndarray, coords: np.ndarray | None = None
     C = np.array(cents)
     D = np.linalg.norm(C[:, None] - C[None], axis=-1)
     for i, name in enumerate(names):
-        order = [j for j in np.argsort(D[i], kind="stable") if j != i][:3]
-        out[name]["nearest"] = [[names[j], float(D[i, j])] for j in order]
+        order = [j for j in np.argsort(D[i], kind="stable") if j != i]
+        out[name]["others"] = [[names[j], float(D[i, j])] for j in order]
+        out[name]["nearest"] = out[name]["others"][:3]
     return out
 
 

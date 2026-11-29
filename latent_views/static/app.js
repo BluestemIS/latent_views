@@ -91,6 +91,7 @@ async function openExperiment(eid) {
     return;
   }
   if (seq !== openSeq) return;
+  ++viewSeq; ++textSeq; // loads started for the experiment shown before are dropped when they complete
   Object.assign(S, { eid, detail, view: null, scores: null, selected: null, pinned: null, highlighted: [],
     labels: [], hidden: new Set(), mode: detail.spec.type === 'atlas' ? 'run' : 'token' });
   S.runById = new Map(detail.runs.map((r) => [r.run, r]));
@@ -131,36 +132,49 @@ async function openExperiment(eid) {
 // ---- view -------------------------------------------------------------------------------------------------------
 
 const views = new Map();
-let viewSeq = 0, viewFailed = false;
+// One view request at a time: while one is in flight, slider moves only update S (and the layer label, curve
+// marker and readout); when it completes, the loop fetches whatever S asks for then, skipping the layers passed over.
+// openExperiment bumps viewSeq so a load started for another experiment is never drawn.
+let viewSeq = 0, viewFailed = false, viewBusy = false;
 async function loadView() {
-  const seq = ++viewSeq;
-  const { eid, mode, layer } = S;
-  const key = `${eid}:${mode}:${layer}`;
   renderReadout();
-  let v = views.get(key);
+  if (viewBusy) return;
+  viewBusy = true;
   try {
-    if (!v) {
-      v = await api(`api/experiments/${encodeURIComponent(eid)}/view?layer=${layer}&mode=${mode}`);
-      prepare(v);
-      views.set(key, v);
-      while (views.size > VIEW_CACHE) views.delete(views.keys().next().value);
+    for (;;) {
+      const seq = viewSeq, { eid, mode, layer } = S;
+      const key = `${eid}:${mode}:${layer}`;
+      let v = views.get(key), err = null;
+      if (!v) {
+        try {
+          v = await api(`api/experiments/${encodeURIComponent(eid)}/view?layer=${layer}&mode=${mode}`);
+          prepare(v);
+          views.set(key, v);
+          while (views.size > VIEW_CACHE) views.delete(views.keys().next().value);
+        } catch (e) { err = e; }
+      }
+      if (seq !== viewSeq || eid !== S.eid || mode !== S.mode || layer !== S.layer) {
+        if (S.detail?.meta.status !== 'done') return;  // the experiment now shown has no map
+        continue;  // S moved on while this was loading: fetch what it asks for now
+      }
+      if (err) {
+        viewFailed = true;
+        S.view = null;
+        map.setPoints({ coords: [], rows: [], regions: null }, [], null);
+        S.drawn = 0;
+        showMessage(err.message);
+      } else {
+        viewFailed = false;
+        S.view = v;
+        showMessage(v.rows.length ? '' : 'This layer has no generated tokens to map.');
+        draw();
+      }
+      renderReadout();
+      return;
     }
-  } catch (e) {
-    if (seq !== viewSeq) return;
-    viewFailed = true;
-    S.view = null;
-    map.setPoints({ coords: [], rows: [], regions: null }, [], null);
-    S.drawn = 0;
-    showMessage(e.message);
-    renderReadout();
-    return;
+  } finally {
+    viewBusy = false;
   }
-  if (seq !== viewSeq) return;
-  viewFailed = false;
-  S.view = v;
-  showMessage(v.rows.length ? '' : 'This layer has no generated tokens to map.');
-  draw();
-  renderReadout();
 }
 
 function prepare(v) {
@@ -234,7 +248,9 @@ function draw() {
     const colorOf = new Map((S.detail.sets || []).map((s) => [s.name, s.color]));
     regions = {};
     for (const [name, r] of Object.entries(v.regions)) {
-      if (shown.has(name)) regions[name] = { ...r, color: colorOf.get(name), nearest: r.nearest.filter(([o]) => shown.has(o)) };
+      if (!shown.has(name)) continue;  // links: the 3 nearest among the sets shown ("others" lists them all)
+      const nearest = (r.others ?? r.nearest).filter(([o]) => shown.has(o)).slice(0, 3);
+      regions[name] = { ...r, color: colorOf.get(name), nearest };
     }
   }
   map.setPoints({ coords, rows: keep.map((i) => v.rows[i]), regions, center: v.center, scale: v.scale },
@@ -499,7 +515,7 @@ async function loadText(row = null) {
     if (seq === textSeq) $('#text').replaceChildren(el('p', 'note', e.message));
     return;
   }
-  if (seq !== textSeq) return;
+  if (seq !== textSeq || data.some((d) => !S.runById.has(d.run))) return;
   const box = $('#text');
   box.replaceChildren();
   const scale = Math.max(1e-9, ...data.flatMap((d) => d.tokens.filter((t) => !t.is_prompt).map((t) => Math.abs(t.proj ?? 0))));

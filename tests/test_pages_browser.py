@@ -5,6 +5,7 @@ Skipped without Playwright's Chromium (`uv run playwright install chromium` once
 
     uv run pytest -m browser
 """
+import asyncio
 import socket
 import threading
 import time
@@ -125,6 +126,12 @@ def test_map_page(browser, app):
         assert pg.evaluate("window.__lv.highlighted[0]") == row
         tint = pg.eval_on_selector("#text [data-row] >> nth=5", "e => e.style.backgroundColor")
         assert tint.startswith("rgba(")  # tinted by the projection on the A-B direction
+        views = []
+        pg.on("request", lambda r: views.append(r.url) if "/view?" in r.url else None)
+        pg.evaluate("""() => { const s = document.getElementById('layer');
+            for (const k of [3, 0, 3, 2, 3, 1, 3, 2]) { s.value = k; s.dispatchEvent(new Event('input')); } }""")
+        pg.wait_for_function("window.__lv.view && window.__lv.view.layer === 2 && window.__lv.layer === 2")
+        assert len(views) <= 2, views  # one request in flight, then only the latest layer asked for
         pg.click("#dim-2")
         assert pg.evaluate("window.__lv.dim") == 2
         readout_has(pg, "PC1–2")
@@ -138,8 +145,16 @@ def test_atlas_map_and_errors(browser, make_experiment, tmp_path):
     atlas, _ = make_experiment(store, name="atlas", type="atlas", samples=1, sets=sets)
     failed, _ = make_experiment(store, name="broken", status="failed", seed=1)
     app = server.make_app(stub_rt(), store)
+    slow = {"on": False}
+
+    @app.middleware("http")
+    async def delay_views(request, call_next):  # holds view responses so a switch lands while one is in flight
+        if slow["on"] and request.url.path.endswith("/view"):
+            await asyncio.sleep(0.6)
+        return await call_next(request)
 
     def act(pg, url, w):
+        slow["on"] = False
         pg.goto(url)
         pg.wait_for_selector("#map canvas")
         pg.select_option("#experiment", atlas)
@@ -149,9 +164,13 @@ def test_atlas_map_and_errors(browser, make_experiment, tmp_path):
         assert pg.locator("#map .centroid", has_text="cities").count() == 1
         pg.click("#sets input[type=checkbox] >> nth=0")  # hide a set: its points leave the map
         pg.wait_for_function("window.__lv.drawn === 16")
-        pg.select_option("#experiment", failed)
+        slow["on"] = True
+        pg.fill("#layer", "2")  # its view is held by the server ...
+        pg.select_option("#experiment", failed)  # ... while a not-done experiment opens
         pg.wait_for_function("document.getElementById('message').textContent.includes('not done')")
-        assert pg.is_visible("#message")
+        pg.wait_for_timeout(900)  # the held view arrives: it must not be drawn or hide the message
+        assert pg.is_visible("#message") and "not done" in pg.inner_text("#message")
+        assert pg.evaluate("window.__lv.drawn") == 0 and pg.evaluate("window.__lv.view") is None
     check(browser, app, act)
 
 
@@ -170,3 +189,19 @@ def test_busy_job_message(browser, synthetic_store):
         pg.wait_for_function("document.getElementById('job').textContent.includes('capture 3/10')")
         pg.wait_for_function("document.getElementById('curve-note').textContent.includes('A job is running')")
     check(browser, app, act, allow=("status of 409",))
+
+
+def test_unscored_reason_shown(browser, make_experiment, tmp_path):
+    """A set asked only one prompt cannot be held out by prompt: the readout gives the reason, not a number."""
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    eid, _ = make_experiment(store, sets={"A": ["only question"], "B": [f"question {i}" for i in range(3)]})
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        readout_has(pg, "not scored: needs at least 2 groups")
+        assert "0." not in pg.inner_text("#readout ul")  # no accuracy or control figure for it
+    check(browser, app, act)

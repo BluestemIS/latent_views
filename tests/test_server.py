@@ -77,6 +77,19 @@ def test_view_is_cached_and_sign_aligned(setup):
                                                                  "view-token-L2.npz"}  # aligned from point 0 up
 
 
+def test_cached_view_loads_only_its_layer(setup):
+    from latent_views.analysis import load_view
+    client, store, eid = setup
+    cache = store.cache_dir(eid)
+    client.get(f"/api/experiments/{eid}/view", params={"layer": 2, "mode": "token"})
+    (cache / "view-token-L0.npz").unlink()
+    v = client.get(f"/api/experiments/{eid}/view", params={"layer": 2, "mode": "token"}).json()
+    assert not (cache / "view-token-L0.npz").exists()  # served from L2's file alone, nothing recomputed
+    want = load_view(cache, "token", 2)
+    assert np.allclose(v["coords"], want["coords"], rtol=1e-5, atol=1e-6 * np.abs(want["coords"]).max())
+    assert v["rows"] == want["rows"].tolist() and "components" not in v
+
+
 def test_view_bad_params(client, eid):
     assert client.get(f"/api/experiments/{eid}/view", params={"layer": 4, "mode": "token"}).status_code == 400
     assert client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "x"}).status_code == 400

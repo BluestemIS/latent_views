@@ -19,7 +19,7 @@ from typing import Any, Literal
 import numpy as np
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from llm_common.runtime import DEFAULT_MODEL, MODELS
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -105,6 +105,17 @@ def jsonable(x: Any) -> Any:
     if isinstance(x, float) and not math.isfinite(x):
         return None
     return x
+
+
+def float32_list(x: np.ndarray) -> list:
+    """x as a list of floats rounded to about float32 precision relative to its largest magnitude (short JSON);
+    NaN and infinities as None."""
+    x = np.asarray(x, np.float64)
+    finite = np.isfinite(x)
+    m = float(np.abs(x[finite]).max()) if finite.any() else 0.0
+    if m > 0:
+        x = np.round(x, 6 - int(np.floor(np.log10(m))))
+    return jsonable(x) if not finite.all() else x.tolist()
 
 
 def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
@@ -380,13 +391,21 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         check_mode(mode)
         check_layer(layer)
         ds = dataset(eid)
-        v = views(eid, mode, layer)[-1]
+        try:  # a cached view is already sign-aligned (written in order from point 0): load only this one
+            v = load_view(store.cache_dir(eid), mode, layer)
+        except FileNotFoundError:
+            v = views(eid, mode, layer)[-1]
         rows = v["rows"]
         if mode == "token":
             sets, runs = ds.tokens.set[rows], ds.tokens.run[rows]
         else:
             sets, runs = run_sets(ds)[rows], rows
-        return jsonable({"layer": layer, "mode": mode, **v, "sets": sets, "runs": runs})
+        # built here rather than by FastAPI's encoder, which walks every number again (slow at ~77k points);
+        # "components" is left out (the page does not use it)
+        doc = {"layer": layer, "mode": mode, "coords": float32_list(v["coords"]), "rows": rows.tolist(),
+               "var_ratio": jsonable(v["var_ratio"]), "scores": jsonable(v["scores"]),
+               "regions": jsonable(v["regions"]), "sets": sets.tolist(), "runs": runs.tolist()}
+        return Response(json.dumps(doc, allow_nan=False), media_type="application/json")
 
     @app.get("/api/experiments/{eid}/scores")
     def get_scores(eid: str):

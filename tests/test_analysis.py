@@ -202,6 +202,7 @@ def test_regions_atlas(make_experiment, tmp_path):
     assert set(reg) == set(sets)
     a = reg["a"]
     assert len(a["centroid"]) == 3 and a["spread"] > 0 and len(a["nearest"]) == 3
+    assert a["nearest"] == a["others"][:3] and len(a["others"]) == 4
     assert all(n != "a" for n, _ in a["nearest"]) and [d for _, d in a["nearest"]] == sorted(d for _, d in a["nearest"])
     # centroid is the mean of the set's points in the layer's PCA coords
     coords = v["coords"].reshape(-1, 3)
