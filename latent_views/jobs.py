@@ -1,0 +1,108 @@
+"""The single background job: capture -> analysis -> discovery for a new experiment, or discovery alone for a done one.
+
+One job runs at a time, in a daemon thread that holds rt.lock for the whole job: capture runs the model, and analysis
+and discovery use the GPU (without the model) right after it, so nothing else should run the model meanwhile.
+"""
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from typing import Literal
+
+from latent_views.analysis import analyse
+from latent_views.capture import capture_experiment, d_model, n_points
+from latent_views.dataset import Dataset
+from latent_views.discovery import discover
+from latent_views.store import ExperimentSpec, Store
+
+Stage = Literal["capture", "analysis", "discovery"]
+DEFAULT_KS = (8, 16, 32)
+
+
+class JobBusy(Exception):
+    pass
+
+
+class Jobs:
+    def __init__(self, rt, store: Store):
+        self.rt, self.store = rt, store
+        self._guard = threading.Lock()  # makes the busy check and the start one step
+        self._thread: threading.Thread | None = None
+        self._status = dict(eid=None, stage=None, done=0, total=0, error=None)
+        self._spec: ExperimentSpec | None = None
+
+    @property
+    def busy(self) -> bool:
+        return self._status["stage"] is not None  # the thread clears it as its last step
+
+    def status(self) -> dict:
+        """{"eid", "stage" (None when idle), "done", "total" (progress within the stage), "error" (the last job's
+        error, or None)}. After a job ends, eid and error stay until the next one starts."""
+        return dict(self._status)
+
+    def running(self) -> tuple[str | None, ExperimentSpec | None]:
+        """(eid, spec) of the running job, or (None, None)."""
+        return (self._status["eid"], self._spec) if self.busy else (None, None)
+
+    def start(self, spec: ExperimentSpec) -> str:
+        """Create the experiment and run capture, analysis and (discovery experiments) discovery. Status `done` is
+        set after analysis, so the map is usable while discovery runs; any exception before that sets `failed`."""
+        with self._guard:
+            self._check_idle()
+            eid = self.store.create(spec, n_points(self.rt), d_model(self.rt))
+            self._launch(eid, spec, "capture", lambda: self._full(eid, spec))
+        return eid
+
+    def start_discovery(self, eid: str, variant: Literal["token", "smooth"], ks: tuple[int, ...]) -> None:
+        """Run discovery on a done experiment (its status is left as it is)."""
+        with self._guard:
+            self._check_idle()
+            spec = self.store.spec(eid)
+            self._launch(eid, spec, "discovery", lambda: self._discover(eid, variant, tuple(ks)))
+
+    def _check_idle(self) -> None:
+        if self.busy:
+            raise JobBusy(f"A job is already running (experiment '{self._status['eid']}', "
+                          f"{self._status['stage']}). Wait for it to finish.")
+
+    def _launch(self, eid: str, spec: ExperimentSpec, first: Stage, body: Callable[[], None]) -> None:
+        self._spec = spec
+        self._status = dict(eid=eid, stage=first, done=0, total=0, error=None)  # busy from here on
+
+        def run():
+            try:
+                with self.rt.lock:
+                    body()
+            except Exception as e:  # reported through status(); the experiment's status is set by body
+                self._status["error"] = str(e) or type(e).__name__
+            finally:
+                self._status["stage"] = None
+        self._thread = threading.Thread(target=run, daemon=True, name=f"latent_views job {eid}")
+        self._thread.start()
+
+    def _stage(self, stage: Stage) -> Callable[[int, int], None]:
+        self._status.update(stage=stage, done=0, total=0)
+
+        def progress(done: int, total: int) -> None:
+            self._status.update(done=done, total=total)
+        return progress
+
+    def _full(self, eid: str, spec: ExperimentSpec) -> None:
+        try:
+            capture_experiment(self.rt, self.store, eid, self._stage("capture"))
+            ds = Dataset.open(self.store, eid, require_done=False)
+            analyse(ds, self.store, eid, self._stage("analysis"))
+        except Exception as e:
+            self.store.set_status(eid, "failed", str(e) or type(e).__name__)
+            raise
+        self.store.set_status(eid, "done")
+        if spec.type == "discovery":
+            try:
+                discover(ds, self.store, eid, DEFAULT_KS, "token", progress=self._stage("discovery"))
+            except Exception as e:  # the map stays usable: keep `done` and record the error
+                self.store.set_status(eid, "done", f"Discovery failed: {e}")
+                raise
+
+    def _discover(self, eid: str, variant: Literal["token", "smooth"], ks: tuple[int, ...]) -> None:
+        ds = Dataset.open(self.store, eid)
+        discover(ds, self.store, eid, ks, variant, progress=self._stage("discovery"))

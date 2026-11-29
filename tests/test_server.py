@@ -1,0 +1,325 @@
+"""The HTTP API on CPU: a stub runtime (no model) over synthetic store experiments. Capture is replaced by a fake that
+writes synthetic states, so the job runner is covered too; the real capture runs in test_server_gpu.py."""
+import threading
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from latent_views import jobs as jobs_mod
+from latent_views import server
+from latent_views.experiments import starters
+from latent_views.store import Store, TokenRow
+
+MODEL = "unsloth/Qwen3.5-2B"
+
+
+def stub_rt(n_layers=3, d=16):
+    """What make_app needs from a runtime when no model is touched (see make_app's docstring)."""
+    return SimpleNamespace(name=MODEL, lock=threading.RLock(), encode=lambda text: [0] * len(text.split()),
+                           layers=[None] * n_layers, model=SimpleNamespace(config=SimpleNamespace(hidden_size=d)))
+
+
+@pytest.fixture
+def setup(synthetic_store):
+    store, eid, direction = synthetic_store
+    return TestClient(server.make_app(stub_rt(), store)), store, eid
+
+
+@pytest.fixture
+def client(setup):
+    return setup[0]
+
+
+@pytest.fixture
+def eid(setup):
+    return setup[2]
+
+
+def persona():
+    return starters(MODEL)["persona"].to_dict()
+
+
+def wait_idle(client, timeout=60):
+    end = time.time() + timeout
+    while time.time() < end:
+        s = client.get("/api/job").json()
+        if s["stage"] is None:
+            return s
+        time.sleep(0.05)
+    raise AssertionError("job did not finish")
+
+
+def test_info_and_starters(client):
+    info = client.get("/api/info").json()
+    assert (info["model"], info["n_points"], info["d_model"]) == (MODEL, 4, 16)
+    assert MODEL in info["models"] and info["free_bytes"] > 0
+    st = client.get("/api/starters").json()
+    assert set(st) == {"persona", "atlas", "discovery"} and st["persona"]["sets"][0]["name"] == "A"
+
+
+def test_list_and_view(client, eid):
+    assert client.get("/api/experiments").json()[0]["id"] == eid
+    v = client.get(f"/api/experiments/{eid}/view", params={"layer": 3, "mode": "token"}).json()
+    assert len(v["coords"]) == 3 * len(v["rows"]) and 0 < sum(v["var_ratio"]) <= 1 and "A" in v["scores"]
+    assert len(v["sets"]) == len(v["runs"]) == len(v["rows"]) == 2 * 4 * 2 * 6
+    r = client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "run"}).json()
+    assert r["rows"] == r["runs"] == list(range(16)) and r["sets"] == [0] * 8 + [1] * 8
+
+
+def test_view_is_cached_and_sign_aligned(setup):
+    client, store, eid = setup
+    cache = store.cache_dir(eid)
+    client.get(f"/api/experiments/{eid}/view", params={"layer": 2, "mode": "token"})
+    assert {p.name for p in cache.glob("view-token-*.npz")} == {"view-token-L0.npz", "view-token-L1.npz",
+                                                                 "view-token-L2.npz"}  # aligned from point 0 up
+
+
+def test_view_bad_params(client, eid):
+    assert client.get(f"/api/experiments/{eid}/view", params={"layer": 4, "mode": "token"}).status_code == 400
+    assert client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "x"}).status_code == 400
+
+
+def test_unknown_id_404(client):
+    for path in ("/api/experiments/nope", "/api/experiments/..%2F..%2Fetc/view?layer=0&mode=token",
+                 "/api/experiments/nope/labels"):
+        assert client.get(path).status_code == 404
+    assert client.delete("/api/experiments/nope").status_code == 404
+
+
+def test_detail(client, eid):
+    d = client.get(f"/api/experiments/{eid}").json()
+    assert d["spec"]["type"] == "behavior" and d["meta"]["status"] == "done" and len(d["runs"]) == 16
+    r = d["runs"][3]
+    assert (r["run"], r["set"], r["prompt"], r["sample"], r["n_generated"]) == (3, 0, 1, 1, 6)
+    assert (r["first_row"], r["n_rows"]) == (27, 9) and [s["name"] for s in d["sets"]] == ["A", "B"]
+
+
+def test_run_tokens_have_projection(client, eid):
+    r = client.get(f"/api/experiments/{eid}/runs/2", params={"layer": 3}).json()
+    toks = r["tokens"]
+    assert len(toks) == 9 and [t["row"] for t in toks] == list(range(18, 27))
+    gen = [t for t in toks if not t["is_prompt"]]
+    assert len(gen) == 6 and all(isinstance(t["proj"], float) for t in gen)
+    assert all(t["prob"] is None for t in toks if t["is_prompt"]) and gen[0]["text"] == "t3"
+    assert np.mean([t["proj"] for t in gen]) > 1  # set A sits +3 along the direction from point 2 on
+    other = client.get(f"/api/experiments/{eid}/runs/10", params={"layer": 3}).json()["tokens"]
+    assert np.mean([t["proj"] for t in other if not t["is_prompt"]]) < -1
+    assert client.get(f"/api/experiments/{eid}/runs/99").status_code == 404
+
+
+def test_scores_and_divergence(client, eid):
+    s = client.get(f"/api/experiments/{eid}/scores").json()
+    assert len(s["token"]) == len(s["run"]) == 4 and s["token"][3]["A"]["acc"] > 0.9
+    div = client.get(f"/api/experiments/{eid}/divergence").json()["values"]
+    assert len(div) == 4 and len(div[0]) == 6 and all(x is None or isinstance(x, float) for row in div for x in row)
+
+
+def test_divergence_404_for_more_sets(make_experiment, tmp_path):
+    store = Store(tmp_path / "d")
+    eid, _ = make_experiment(store, sets={"a": ["p1", "p2"], "b": ["p3", "p4"], "c": ["p5", "p6"]})
+    client = TestClient(server.make_app(stub_rt(), store))
+    assert client.get(f"/api/experiments/{eid}/divergence").status_code == 404
+
+
+@pytest.mark.parametrize("mutate, phrase", [  # Review Focus 4: the five cases from Task 2's test
+    (lambda s: s["sets"][0]["prompts"].append(""), "empty prompt"),
+    (lambda s: s["sets"][1].update(name=s["sets"][0]["name"]), "unique"),
+    (lambda s: s["sets"].pop(), "exactly 2 sets"),
+    (lambda s: s["sets"][0]["prompts"].append("x " * 600), "512 tokens"),
+    (lambda s: s.update(samples=0), "samples"),
+])
+def test_create_rejects_bad_specs(client, mutate, phrase):
+    bad = persona()
+    mutate(bad)
+    r = client.post("/api/experiments", json=bad)
+    assert r.status_code == 400 and any(phrase in d for d in r.json()["detail"])
+    e = client.post("/api/estimate", json=bad).json()
+    assert e["ok"] is False and any(phrase in d for d in e["errors"])
+
+
+def test_create_rejects_malformed(client):
+    bad = persona()
+    bad["sets"][0]["prompts"] = "not a list"
+    r = client.post("/api/experiments", json=bad)
+    assert r.status_code == 400 and any("prompts" in d for d in r.json()["detail"])
+    bad = persona()
+    bad["type"] = "other"
+    assert client.post("/api/experiments", json=bad).status_code == 400
+    bad = persona()
+    bad["model"] = "Qwen/Qwen3-1.7B"  # a known model, but not the one this server runs
+    r = client.post("/api/experiments", json=bad)
+    assert r.status_code == 400 and any("runs unsloth/Qwen3.5-2B" in d for d in r.json()["detail"])
+
+
+def test_estimate(client):
+    e = client.post("/api/estimate", json=persona()).json()
+    assert e["ok"] and e["errors"] == [] and e["tokens"] > 0 and e["bytes"] == e["tokens"] * 4 * 16 * 2
+
+
+def test_create_refuses_when_disk_short(client, monkeypatch):
+    monkeypatch.setattr(server, "free_bytes", lambda path: 5 * 1024 ** 3)
+    r = client.post("/api/experiments", json=persona())
+    assert r.status_code == 400 and any("disk" in d for d in r.json()["detail"])
+    assert client.post("/api/estimate", json=persona()).json()["ok"] is False
+
+
+def test_interrupted_on_startup(tmp_path, make_experiment):
+    # Review Focus 2: a store with a "running" experiment -> listed as "interrupted", /view 409, DELETE succeeds
+    store = Store(tmp_path / "d")
+    eid, _ = make_experiment(store, status="running")
+    client = TestClient(server.make_app(stub_rt(), store))
+    assert client.get("/api/experiments").json()[0]["status"] == "interrupted"
+    r = client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"})
+    assert r.status_code == 409 and "interrupted" in r.json()["detail"]
+    assert client.get(f"/api/experiments/{eid}").json()["meta"]["status"] == "interrupted"
+    assert client.delete(f"/api/experiments/{eid}").status_code == 200
+    assert client.get("/api/experiments").json() == []
+
+
+def test_corrupt_listed_and_deletable(setup):
+    client, store, eid = setup
+    (store.root / eid / "experiment.json").write_text("{")
+    assert client.get("/api/experiments").json()[0]["status"] == "corrupt"
+    assert client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"}).status_code == 409
+    assert client.delete(f"/api/experiments/{eid}").status_code == 200
+
+
+def test_pool_missing_rejected(client, eid, make_experiment, setup):
+    # Review Focus 5: pooling an id that does not exist, is not done, or ran on another model -> 400 naming it
+    store = setup[1]
+    spec = starters(MODEL)["discovery"].to_dict()
+    spec["pool"] = ["nope"]
+    r = client.post("/api/experiments", json=spec)
+    assert r.status_code == 400 and any("'nope'" in d for d in r.json()["detail"])
+    other, _ = make_experiment(store, name="other", model="Qwen/Qwen3-1.7B")
+    failed, _ = make_experiment(store, name="failed", status="failed")
+    spec["pool"] = [eid, other, failed]
+    detail = client.post("/api/experiments", json=spec).json()["detail"]
+    assert any(other in d and "Qwen/Qwen3-1.7B" in d for d in detail)
+    assert any(failed in d and "failed" in d for d in detail) and not any(f"'{eid}'" in d for d in detail)
+
+
+def test_labels_roundtrip_and_validation(setup):
+    client, store, eid = setup
+    assert client.get(f"/api/experiments/{eid}/labels").json() == []
+    client.get(f"/api/experiments/{eid}/view", params={"layer": 1, "mode": "token"})
+    client.get(f"/api/experiments/{eid}/scores")
+    lab = [{"name": "early", "color": "#123456", "spans": [[r, 3, 5] for r in range(0, 16, 2)]}]
+    assert client.put(f"/api/experiments/{eid}/labels", json=lab).status_code == 200
+    assert client.get(f"/api/experiments/{eid}/labels").json() == lab
+    cache = store.cache_dir(eid)
+    assert not (cache / "scores.json").exists() and not list(cache.glob("view-*.npz"))
+    s = client.get(f"/api/experiments/{eid}/scores").json()
+    assert "early" in s["token"][0]
+    v = client.get(f"/api/experiments/{eid}/view", params={"layer": 1, "mode": "token"}).json()
+    assert "early" in v["scores"]
+    for bad in ([{"name": "x", "color": "#000", "spans": [[999, 0, 1]]}],
+                [{"name": "x", "color": "#000", "spans": [[0, 4, 2]]}],
+                [{"name": "x", "color": "#000", "spans": [[0, 0, 9]]}],
+                [{"name": "", "color": "#000", "spans": []}],
+                [{"name": "x", "color": "#000", "spans": []}, {"name": "x", "color": "#000", "spans": []}],
+                [{"name": "x", "spans": "no"}]):
+        r = client.put(f"/api/experiments/{eid}/labels", json=bad)
+        assert r.status_code == 400, bad
+    assert client.get(f"/api/experiments/{eid}/labels").json() == lab
+
+
+def test_discovery_not_run_404(client, eid):
+    r = client.get(f"/api/experiments/{eid}/discovery", params={"variant": "token", "k": 8})
+    assert r.status_code == 404 and r.json()["detail"] == "not run"
+
+
+def fake_capture(gate=None, fail=False):
+    """A stand-in for capture_experiment: synthetic states (4 points, d=16; set 0 shifted from point 2 on)."""
+    def capture(rt, store, eid, progress, batch_size=16):
+        if gate is not None:
+            gate.wait(10)
+        if fail:
+            raise RuntimeError("the GPU caught fire")
+        spec, rng = store.spec(eid), np.random.default_rng(0)
+        runs = [(si, pi, k) for si, s in enumerate(spec.sets) for pi in range(len(s.prompts))
+                for k in range(spec.samples)]
+        w = store.writer(eid)
+        for run, (si, pi, k) in enumerate(runs):
+            n = 3 + spec.max_new_tokens
+            st = rng.normal(scale=0.3, size=(4, n, 16)) + rng.normal(size=16) * (pi + 1) * 0.1
+            st[2:, 3:, 0] += 3.0 * (si == 0)
+            w.append([TokenRow(run, si, pi, k, i, i < 3, 100 + i % 5, f"t{i % 5}", np.nan if i < 3 else 0.5)
+                      for i in range(n)], st.astype(np.float16))
+            progress(run + 1, len(runs))
+        w.close()
+    return capture
+
+
+def small_spec(type="behavior", n_sets=2):
+    sets = [{"name": f"s{i}", "color": "#888888", "prompts": [f"question {j}" for j in range(4)]}
+            for i in range(n_sets)]
+    return {"name": "small", "type": type, "model": MODEL, "sets": sets, "samples": 2, "max_new_tokens": 6}
+
+
+def test_job_runs_capture_then_analysis(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture())
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec()).json()["id"]
+    s = wait_idle(client)
+    assert s["eid"] == eid and s["error"] is None and s["done"] == s["total"] == 4
+    assert client.get(f"/api/experiments/{eid}").json()["meta"]["status"] == "done"
+    assert (store.cache_dir(eid) / "scores.json").exists() and (store.cache_dir(eid) / "divergence.npy").exists()
+    assert not list(store.cache_dir(eid).glob("discovery-*"))  # behavior experiments skip discovery
+    v = client.get(f"/api/experiments/{eid}/view", params={"layer": 3, "mode": "token"}).json()
+    assert v["scores"]["s0"]["acc"] > 0.9
+
+
+def test_job_busy_and_delete_conflict(tmp_path, monkeypatch):
+    gate = threading.Event()
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture(gate))
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec()).json()["id"]
+    assert client.get("/api/job").json()["stage"] == "capture"
+    assert client.post("/api/experiments", json=small_spec()).status_code == 409
+    assert client.delete(f"/api/experiments/{eid}").status_code == 409
+    assert client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"}).status_code == 409
+    gate.set()
+    wait_idle(client)
+    assert client.delete(f"/api/experiments/{eid}").status_code == 200
+
+
+def test_job_failure_marks_failed(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture(fail=True))
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec()).json()["id"]
+    s = wait_idle(client)
+    assert "GPU caught fire" in s["error"]
+    e = client.get("/api/experiments").json()[0]
+    assert e["status"] == "failed" and "GPU caught fire" in e["error"]
+
+
+def test_discovery_job_and_endpoints(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture())
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec("discovery", 3)).json()["id"]
+    s = wait_idle(client)
+    assert s["error"] is None
+    d = client.get(f"/api/experiments/{eid}/discovery", params={"variant": "token", "k": 8}).json()
+    assert len(d["layers"]) == 4 and "links" in d and all("members" not in c for L in d["layers"] for c in L)
+    m = client.get(f"/api/experiments/{eid}/discovery/members",
+                   params={"variant": "token", "k": 8, "layer": 2}).json()
+    assert {int(c) for c in m} == {c["id"] for c in d["layers"][2]}
+    assert sum(len(r) for r in m.values()) == 3 * 4 * 2 * 6  # every generated row in exactly one cluster
+    assert client.get(f"/api/experiments/{eid}/discovery",
+                      params={"variant": "smooth", "k": 8}).status_code == 404
+    assert client.post(f"/api/experiments/{eid}/discovery", json={"variant": "bad", "ks": [8]}).status_code == 400
+    assert client.post(f"/api/experiments/{eid}/discovery", json={"variant": "smooth", "ks": [4]}).status_code == 200
+    s = wait_idle(client)
+    assert s["error"] is None and s["eid"] == eid
+    assert len(client.get(f"/api/experiments/{eid}/discovery",
+                          params={"variant": "smooth", "k": 4}).json()["layers"]) == 4
+    assert client.get(f"/api/experiments/{eid}/discovery/members",
+                      params={"variant": "smooth", "k": 4, "layer": 9}).status_code == 400

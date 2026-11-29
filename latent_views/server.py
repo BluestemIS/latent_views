@@ -1,0 +1,513 @@
+"""HTTP server for latent_views: experiments, the background job, maps, scores, divergence, discovery and labels.
+
+    uv run python -m latent_views.server [--model unsloth/Qwen3.5-2B] [--host 127.0.0.1] [--port 8810] [--data-dir ./data]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import threading
+from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from llm_common.runtime import DEFAULT_MODEL, MODELS
+from pydantic import BaseModel, TypeAdapter, ValidationError
+
+from latent_views.analysis import direction, divergence, layer_view, load_view, save_view
+from latent_views.capture import d_model, n_points
+from latent_views.dataset import Dataset, DatasetError
+from latent_views.experiments import estimate_tokens, starters, validate
+from latent_views.jobs import JobBusy, Jobs
+from latent_views.store import RESERVE_BYTES, ExperimentSpec, Store, disk_estimate, free_bytes
+
+STATIC = Path(__file__).parent / "static"
+COMPUTE_WAIT = 30  # seconds a request waits for the GPU (held by a running job) before answering 409
+DISCOVERY_CACHE = 4  # parsed discovery files kept in memory
+MAX_K = 256
+
+
+class SetIn(BaseModel):
+    name: str
+    color: str
+    prompts: list[str]
+    items: list[str | None] | None = None
+    system: str | None = None
+    kind: Literal["chat", "raw"] = "chat"
+
+
+class SpecIn(BaseModel):
+    name: str
+    type: Literal["behavior", "atlas", "discovery"]
+    model: str
+    sets: list[SetIn]
+    samples: int = 1
+    max_new_tokens: int = 64
+    temperature: float = 0.7
+    seed: int = 0
+    pool: list[str] = []
+
+
+class LabelIn(BaseModel):
+    name: str
+    color: str
+    spans: list[tuple[int, int, int]]
+
+
+class DiscoveryReq(BaseModel):
+    variant: str = "token"
+    ks: list[int] = [8, 16, 32]
+
+
+LABELS = TypeAdapter(list[LabelIn])
+
+
+def _sentences(e: ValidationError, what: str) -> list[str]:
+    return [f"The {what} field {'.'.join(map(str, x['loc'])) or '(top level)'} is invalid: {x['msg']}."
+            for x in e.errors()]
+
+
+def _gb(n: float) -> str:
+    return f"{n / 1024 ** 3:.1f} GB"
+
+
+def jsonable(x: Any) -> Any:
+    """x with numpy arrays and scalars as lists and numbers, and NaN or infinite floats as None."""
+    if isinstance(x, np.ndarray):
+        if x.dtype.kind == "f":
+            bad = ~np.isfinite(x)
+            if bad.any():
+                o = x.astype(object)
+                o[bad] = None
+                return [jsonable(v) for v in o] if x.ndim > 1 else o.tolist()
+        return x.tolist()
+    if isinstance(x, dict):
+        return {k: jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [jsonable(v) for v in x]
+    if isinstance(x, np.generic):
+        x = x.item()
+    if isinstance(x, float) and not math.isfinite(x):
+        return None
+    return x
+
+
+def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
+    """The app. At creation, experiments left `running` by a previous process are marked `interrupted`.
+
+    rt is a loaded llm_common Runtime. Endpoints that do not run the model use only: rt.name, rt.lock (an RLock),
+    rt.encode(text) -> list of token ids (only its length is used), len(rt.layers) and
+    rt.model.config.hidden_size (for n_points and d_model); a stub with those is enough for tests."""
+    app = FastAPI(title="latent_views")
+    jobs = jobs or Jobs(rt, store)
+    store.mark_interrupted()
+    P, D = n_points(rt), d_model(rt)
+    datasets: dict[str, Dataset] = {}  # token tables only: never call .layer on these (it keeps a float32 copy)
+    directions: dict[tuple[str, int], tuple[np.ndarray, float]] = {}
+    discovery_cache: OrderedDict[tuple[str, str, int], tuple[int, dict, list[dict]]] = OrderedDict()
+    gens: dict[str, int] = {}  # bumped when an experiment's cached views go stale; a compute that started before
+    save_lock = threading.Lock()  # a bump does not save its (stale) result
+
+    # ---- helpers ----------------------------------------------------------------------------------------------
+
+    def known(eid: str) -> str:
+        """eid if it is an experiment in the store's listing, else 404 (no other path is ever touched)."""
+        if eid not in {p.name for p in store.root.iterdir() if (p / "experiment.json").is_file()}:
+            raise HTTPException(404, f"There is no experiment '{eid}'.")
+        return eid
+
+    def meta(eid: str) -> dict:
+        try:
+            return store.meta(eid)
+        except (ValueError, KeyError, OSError) as e:
+            raise HTTPException(409, f"Experiment '{eid}' is unreadable ({e}).")
+
+    def require_done(eid: str) -> None:
+        known(eid)
+        m = meta(eid)
+        if m["status"] != "done":
+            why = f" ({m['error']})" if m.get("error") else ""
+            raise HTTPException(409, f"Experiment '{eid}' is {m['status']}, not done{why}, so it has no map.")
+
+    def dataset(eid: str) -> Dataset:
+        require_done(eid)
+        if eid not in datasets:
+            try:
+                datasets[eid] = Dataset.open(store, eid)
+            except DatasetError as e:
+                raise HTTPException(409, str(e))
+        return datasets[eid]
+
+    def fresh(eid: str) -> Dataset:
+        try:
+            return Dataset.open(store, eid)
+        except DatasetError as e:
+            raise HTTPException(409, str(e))
+
+    def forget(eid: str | None = None) -> None:
+        """Drop in-memory state for eid (None: for every experiment)."""
+        for d in (datasets, gens):
+            for k in [k for k in d if eid is None or k == eid]:
+                del d[k]
+        for d in (directions, discovery_cache):
+            for k in [k for k in d if eid is None or k[0] == eid]:
+                del d[k]
+
+    @contextmanager
+    def gpu() -> Iterator[None]:
+        """Hold rt.lock for an on-demand computation (it uses the GPU, as a running job does)."""
+        if not rt.lock.acquire(timeout=COMPUTE_WAIT):
+            raise HTTPException(409, "A job is using the GPU; this needs computing and will be available when the "
+                                     "job finishes. Try again then.")
+        try:
+            yield
+        finally:
+            rt.lock.release()
+
+    def save_if_current(eid: str, gen: int, save) -> None:
+        with save_lock:
+            if gens.get(eid, 0) == gen:
+                save()
+
+    def write_atomic(path: Path, data: bytes) -> None:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+
+    def check_layer(k: int) -> None:
+        if not 0 <= k < P:
+            raise HTTPException(400, f"layer must be between 0 and {P - 1} (got {k}).")
+
+    def check_mode(mode: str) -> None:
+        if mode not in ("token", "run"):
+            raise HTTPException(400, f"mode is token or run (got '{mode}').")
+
+    def views(eid: str, mode: str, upto: int) -> list[dict]:
+        """The cached views of points 0..upto, computing the missing ones (signs aligned from point 0 up)."""
+        cache = store.cache_dir(eid)
+        out = []
+        try:
+            for k in range(upto + 1):
+                out.append(load_view(cache, mode, k))
+            return out
+        except FileNotFoundError:
+            pass
+        with gpu():
+            gen = gens.get(eid, 0)
+            ds, prev, out = fresh(eid), None, []
+            for k in range(upto + 1):
+                try:
+                    v = load_view(cache, mode, k)
+                except FileNotFoundError:
+                    v = layer_view(ds, k, mode, prev)
+                    save_if_current(eid, gen, lambda: save_view(cache, mode, k, v))
+                prev = v["components"]
+                out.append(v)
+        return out
+
+    def scores(eid: str) -> dict:
+        path = store.cache_dir(eid) / "scores.json"
+        try:
+            return json.loads(path.read_text())
+        except FileNotFoundError:
+            pass
+        gen = gens.get(eid, 0)
+        doc = {mode: [v["scores"] for v in views(eid, mode, P - 1)] for mode in ("token", "run")}
+        save_if_current(eid, gen, lambda: write_atomic(path, json.dumps(doc).encode()))
+        return doc
+
+    def run_sets(ds: Dataset) -> np.ndarray:
+        t = ds.tokens
+        out = np.zeros(int(t.run.max()) + 1 if len(t) else 0, np.int64)
+        out[t.run] = t.set
+        return out
+
+    def check_spec(body: Any) -> tuple[ExperimentSpec | None, list[str], int, int, int]:
+        """(spec or None, error sentences, estimated tokens, bytes, free bytes)."""
+        free = free_bytes(store.root)
+        try:
+            spec = ExperimentSpec.from_dict(SpecIn.model_validate(body).model_dump())
+        except ValidationError as e:
+            return None, _sentences(e, "experiment"), 0, 0, free
+        count = lambda text: len(rt.encode(text))
+        errs = validate(spec, count, MODELS)
+        if spec.model in MODELS and spec.model != rt.name:
+            errs.append(f"This server runs {rt.name}, not {spec.model}; restart it with --model {spec.model} to "
+                        f"use that model.")
+        rows = {e["id"]: e for e in store.list()}
+        for i, pid in enumerate(spec.pool):
+            e = rows.get(pid)
+            if pid in spec.pool[:i]:
+                errs.append(f"Pooled experiment '{pid}' is listed twice.")
+            elif e is None:
+                errs.append(f"Pooled experiment '{pid}' does not exist (it may have been deleted).")
+            elif e["status"] != "done":
+                errs.append(f"Pooled experiment '{pid}' is {e['status']}, not done.")
+            elif e["model"] != spec.model:
+                errs.append(f"Pooled experiment '{pid}' ran on {e['model']}, not {spec.model}.")
+            elif (store.meta(pid)["n_points"], store.meta(pid)["d_model"]) != (P, D):
+                errs.append(f"Pooled experiment '{pid}' has different readout points or state size.")
+        tokens = estimate_tokens(spec, count)
+        size = disk_estimate(tokens, P, D)
+        if size > free - RESERVE_BYTES:
+            errs.append(f"Not enough disk space: this run needs about {_gb(size)}, {_gb(free)} is free and "
+                        f"{_gb(RESERVE_BYTES)} is kept in reserve. Make the run smaller or free some disk.")
+        return spec, errs, tokens, size, free
+
+    def discovery_doc(eid: str, variant: str, k: int) -> tuple[dict, list[dict]]:
+        """(the discovery file without members, per layer {cluster id: member rows}), parsed once per file version."""
+        if variant not in ("token", "smooth"):
+            raise HTTPException(400, f"variant is token or smooth (got '{variant}').")
+        path = store.cache_dir(known(eid)) / f"discovery-{variant}-k{k}.json"
+        try:
+            mtime = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            raise HTTPException(404, "not run")
+        key = (eid, variant, k)
+        hit = discovery_cache.get(key)
+        if hit is None or hit[0] != mtime:
+            doc = json.loads(path.read_text())
+            members = [{str(c["id"]): np.asarray(c.pop("members"), np.int64) for c in layer}
+                       for layer in doc["layers"]]
+            hit = (mtime, doc, members)
+            discovery_cache[key] = hit
+            while len(discovery_cache) > DISCOVERY_CACHE:
+                discovery_cache.popitem(last=False)
+        discovery_cache.move_to_end(key)
+        return hit[1], hit[2]
+
+    # ---- endpoints ---------------------------------------------------------------------------------------------
+
+    @app.get("/api/info")
+    def info():
+        return {"model": rt.name, "n_points": P, "d_model": D, "free_bytes": free_bytes(store.root), "models": MODELS}
+
+    @app.get("/api/starters")
+    def get_starters():
+        return {k: v.to_dict() for k, v in starters(rt.name).items()}
+
+    @app.post("/api/estimate")
+    def estimate(body: Any = Body(...)):
+        spec, errs, tokens, size, free = check_spec(body)
+        return {"tokens": tokens, "bytes": size, "free_bytes": free, "ok": spec is not None and not errs,
+                "errors": errs}
+
+    @app.post("/api/experiments")
+    def create(body: Any = Body(...)):
+        spec, errs, *_ = check_spec(body)
+        if errs:
+            raise HTTPException(400, errs)
+        try:
+            return {"id": jobs.start(spec)}
+        except JobBusy as e:
+            raise HTTPException(409, str(e))
+
+    @app.get("/api/experiments")
+    def list_experiments():
+        return store.list()
+
+    @app.get("/api/experiments/{eid}")
+    def detail(eid: str):
+        known(eid)
+        m = meta(eid)
+        try:
+            spec = store.spec(eid)
+        except (ValueError, KeyError, TypeError) as e:
+            raise HTTPException(409, f"Experiment '{eid}' is unreadable ({e}).")
+        sets, sources = spec.sets, [eid]
+        if m["status"] == "done":
+            ds = dataset(eid)
+            t, sets, sources, source = ds.tokens, ds.sets, ds.sources, ds.tokens.source
+        else:  # partial or failed data: its own token table only (never pooled, never analysed)
+            t = store.tokens(eid)
+            source = np.zeros(len(t), np.int32)
+        runs = []
+        if len(t):
+            ids, first, n = np.unique(t.run, return_index=True, return_counts=True)
+            gen = np.bincount(t.run, weights=~t.is_prompt, minlength=int(ids.max()) + 1)
+            for r, f, c in zip(ids.tolist(), first.tolist(), n.tolist()):
+                runs.append({"run": r, "set": int(t.set[f]), "prompt": int(t.prompt[f]), "sample": int(t.sample[f]),
+                             "n_generated": int(gen[r]), "first_row": f, "n_rows": c, "source": int(source[f])})
+        return {"id": eid, "spec": spec.to_dict(), "meta": m, "sets": [asdict(s) for s in sets], "sources": sources,
+                "runs": runs}
+
+    @app.delete("/api/experiments/{eid}")
+    def delete(eid: str):
+        known(eid)
+        running, spec = jobs.running()
+        if eid == running:
+            raise HTTPException(409, f"Experiment '{eid}' is the running job; wait for it to finish.")
+        if spec is not None and eid in spec.pool:
+            raise HTTPException(409, f"The running job pools experiment '{eid}'; wait for it to finish.")
+        store.delete(eid)
+        forget()  # pooled datasets may have read it
+        return {"deleted": eid}
+
+    @app.get("/api/job")
+    def job():
+        return jobs.status()
+
+    @app.get("/api/experiments/{eid}/view")
+    def view(eid: str, layer: int, mode: str = "token"):
+        check_mode(mode)
+        check_layer(layer)
+        ds = dataset(eid)
+        v = views(eid, mode, layer)[-1]
+        rows = v["rows"]
+        if mode == "token":
+            sets, runs = ds.tokens.set[rows], ds.tokens.run[rows]
+        else:
+            sets, runs = run_sets(ds)[rows], rows
+        return jsonable({"layer": layer, "mode": mode, **v, "sets": sets, "runs": runs})
+
+    @app.get("/api/experiments/{eid}/scores")
+    def get_scores(eid: str):
+        dataset(eid)
+        return jsonable(scores(eid))
+
+    @app.get("/api/experiments/{eid}/runs/{run}")
+    def run_tokens(eid: str, run: int, layer: int | None = None):
+        ds = dataset(eid)
+        t = ds.tokens
+        rows = np.flatnonzero(t.run == run)
+        if len(rows) == 0:
+            raise HTTPException(404, f"Experiment '{eid}' has no run {run}.")
+        out = [{"row": int(r), "pos": int(t.pos[r]), "text": t.text[r], "prob": t.prob[r], "is_prompt": t.is_prompt[r]}
+               for r in rows]
+        if layer is not None and len(ds.sets) == 2:
+            check_layer(layer)
+            if (eid, layer) not in directions:
+                X = np.concatenate([store.layer(sid, layer) for sid in ds.sources])  # float16, no float32 copy
+                gen = ds.generated()
+                directions[(eid, layer)] = direction(X[gen], t.set[gen] == 0)
+            unit, mid = directions[(eid, layer)]
+            src = int(t.source[rows[0]])  # a run's rows are contiguous, in one source
+            start = int(np.searchsorted(t.source, src))
+            X = store.layer(ds.sources[src], layer)[rows[0] - start:rows[-1] - start + 1]
+            proj = X.astype(np.float32) @ unit - mid
+            for d, p in zip(out, proj.tolist()):
+                d["proj"] = p
+        return jsonable({"run": run, "layer": layer, "tokens": out})
+
+    @app.get("/api/experiments/{eid}/divergence")
+    def get_divergence(eid: str):
+        ds = dataset(eid)
+        if len(ds.sets) != 2:
+            raise HTTPException(404, f"Divergence compares 2 sets; experiment '{eid}' has {len(ds.sets)}.")
+        path = store.cache_dir(eid) / "divergence.npy"
+        if not path.exists():
+            with gpu():
+                gen = ds.generated()
+                runs = ds.tokens.run[gen]
+                max_pos = int(np.bincount(runs).max()) if len(runs) else 0
+                div = divergence(fresh(eid), max_pos)
+                tmp = path.with_name(path.name + ".tmp")
+                with open(tmp, "wb") as f:
+                    np.save(f, div)
+                os.replace(tmp, path)
+        return {"values": jsonable(np.load(path))}
+
+    @app.get("/api/experiments/{eid}/discovery")
+    def get_discovery(eid: str, variant: str = "token", k: int = 8):
+        doc, _ = discovery_doc(eid, variant, k)
+        return jsonable(doc)
+
+    @app.get("/api/experiments/{eid}/discovery/members")
+    def get_members(eid: str, layer: int, variant: str = "token", k: int = 8):
+        _, members = discovery_doc(eid, variant, k)
+        if not 0 <= layer < len(members):
+            raise HTTPException(400, f"layer must be between 0 and {len(members) - 1} (got {layer}).")
+        return jsonable(members[layer])
+
+    @app.post("/api/experiments/{eid}/discovery")
+    def run_discovery(eid: str, req: DiscoveryReq):
+        if req.variant not in ("token", "smooth"):
+            raise HTTPException(400, f"variant is token or smooth (got '{req.variant}').")
+        if not req.ks or any(not 2 <= k <= MAX_K for k in req.ks):
+            raise HTTPException(400, f"ks must list cluster counts between 2 and {MAX_K}.")
+        dataset(eid)
+        try:
+            jobs.start_discovery(eid, req.variant, tuple(dict.fromkeys(req.ks)))
+        except JobBusy as e:
+            raise HTTPException(409, str(e))
+        return jobs.status()
+
+    @app.get("/api/experiments/{eid}/labels")
+    def get_labels(eid: str):
+        return store.labels(known(eid))
+
+    @app.put("/api/experiments/{eid}/labels")
+    def put_labels(eid: str, body: Any = Body(...)):
+        ds = dataset(eid)
+        try:
+            labels = LABELS.validate_python(body)
+        except ValidationError as e:
+            raise HTTPException(400, _sentences(e, "labels"))
+        t = ds.tokens
+        n_pos = np.zeros(int(t.run.max()) + 1 if len(t) else 0, np.int64)
+        np.maximum.at(n_pos, t.run, t.pos + 1)
+        errs, names = [], [lab.name for lab in labels]
+        for lab in labels:
+            if not lab.name.strip():
+                errs.append("Every label needs a non-empty name.")
+            for run, start, end in lab.spans:
+                if not 0 <= run < len(n_pos) or n_pos[run] == 0:
+                    errs.append(f"Label '{lab.name}': there is no run {run}.")
+                elif not 0 <= start <= end < n_pos[run]:
+                    errs.append(f"Label '{lab.name}': span [{run}, {start}, {end}] is outside run {run} "
+                                f"(positions 0 to {n_pos[run] - 1}, start before end).")
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            errs.append("Label names must be unique; duplicated: " + ", ".join(f"'{n}'" for n in dupes) + ".")
+        if errs:
+            raise HTTPException(400, errs)
+        out = [{"name": lab.name, "color": lab.color, "spans": [list(s) for s in lab.spans]} for lab in labels]
+        with save_lock:  # the cached scores and views embed label scores
+            store.save_labels(eid, out)
+            gens[eid] = gens.get(eid, 0) + 1
+            cache = store.cache_dir(eid)
+            for p in [cache / "scores.json", *cache.glob("view-*.npz")]:
+                p.unlink(missing_ok=True)
+        datasets.pop(eid, None)
+        return out
+
+    @app.get("/")
+    def index():
+        page = STATIC / "index.html"
+        if not page.is_file():
+            raise HTTPException(404, "The page is not built yet.")
+        return FileResponse(page)
+
+    app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
+    return app
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--model", default=DEFAULT_MODEL, choices=MODELS)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8810)
+    ap.add_argument("--data-dir", default="./data")
+    a = ap.parse_args()
+    if a.host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"warning: binding to {a.host}; anyone who can reach it can run the model and read or delete "
+              f"experiments (there is no auth)")
+    import uvicorn
+    from llm_common.runtime import Runtime
+    rt = Runtime(a.model, attn="sdpa").load()
+    store = Store(Path(a.data_dir))
+    print(f"latent_views: http://{a.host}:{a.port}  ({rt.name})")
+    uvicorn.run(make_app(rt, store), host=a.host, port=a.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

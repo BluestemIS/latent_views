@@ -23,14 +23,14 @@ class PooledTokens(Tokens):
     source: np.ndarray  # index into Dataset.sources
 
 
-def _check(store: Store, eid: str, what: str) -> tuple[ExperimentSpec, dict]:
+def _check(store: Store, eid: str, what: str, require_done: bool = True) -> tuple[ExperimentSpec, dict]:
     if not (store.root / eid / "experiment.json").exists():
         raise DatasetError(f"{what} '{eid}' does not exist (it may have been deleted).")
     try:
         spec, meta = store.spec(eid), store.meta(eid)
     except (ValueError, KeyError, TypeError, OSError) as e:
         raise DatasetError(f"{what} '{eid}' is unreadable ({e}).") from e
-    if meta["status"] != "done":
+    if require_done and meta["status"] != "done":
         raise DatasetError(f"{what} '{eid}' is {meta['status']}, not done, so it cannot be analysed.")
     return spec, meta
 
@@ -44,8 +44,10 @@ class Dataset:
         self._cache: tuple[int, np.ndarray] | None = None
 
     @classmethod
-    def open(cls, store: Store, eid: str) -> Dataset:
-        spec, meta = _check(store, eid, "Experiment")
+    def open(cls, store: Store, eid: str, require_done: bool = True) -> Dataset:
+        """require_done=False opens the experiment itself whatever its status (the job analyses it before marking
+        it done); pooled experiments must always be done."""
+        spec, meta = _check(store, eid, "Experiment", require_done)
         specs, metas = [spec], [meta]
         for pid in spec.pool:
             if pid == eid or pid in spec.pool[:spec.pool.index(pid)]:
