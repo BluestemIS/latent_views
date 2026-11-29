@@ -97,3 +97,58 @@ def test_spec_dict_roundtrip():
 
 def test_disk_estimate():
     assert disk_estimate(10_000, 25, 2048) == 10_000 * 25 * 2048 * 2
+
+
+def test_unclosed_writer_is_reconciled_on_interrupt(tmp_path):
+    st = Store(tmp_path)
+    eid = st.create(_spec(), n_points=2, d_model=4)
+    w = st.writer(eid)
+    states = np.arange(2 * 3 * 4, dtype=np.float16).reshape(2, 3, 4)
+    w.append(_rows(0, 3), states)  # no close(): the process "dies" here
+    assert st.mark_interrupted() == [eid]
+    row = st.list()[0]
+    assert row["status"] == "interrupted" and row["n_tokens"] == 3
+    assert len(st.tokens(eid)) == len(st.layer(eid, 0)) == len(st.layer(eid, 1)) == 3
+    assert np.array_equal(st.layer(eid, 1), states[1])
+    st.delete(eid)
+    assert st.list() == []
+
+
+def test_truncated_tail_is_cut_on_interrupt(tmp_path):
+    st = Store(tmp_path)
+    eid = st.create(_spec(), n_points=2, d_model=4)
+    w = st.writer(eid)
+    w.append(_rows(0, 3), np.ones((2, 3, 4), np.float16))
+    w.append(_rows(3, 1), np.ones((2, 1, 4), np.float16))
+    # crash mid-append: half a line in tokens.jsonl, layer 1 one row short
+    tok = tmp_path / eid / "tokens.jsonl"
+    tok.write_bytes(tok.read_bytes()[:-10])
+    import os
+    os.truncate(tmp_path / eid / "states" / "L1.bin", 3 * 4 * 2 + 5)
+    st.mark_interrupted()
+    assert st.meta(eid)["n_tokens"] == 3
+    assert len(st.tokens(eid)) == len(st.layer(eid, 0)) == len(st.layer(eid, 1)) == 3
+    assert (tmp_path / eid / "states" / "L0.bin").stat().st_size == 3 * 4 * 2
+
+
+def test_corrupt_experiment_json_is_listed_and_deletable(tmp_path):
+    st = Store(tmp_path)
+    good = st.create(_spec("ok"), 1, 2)
+    bad = st.create(_spec("bad"), 1, 2)
+    (tmp_path / bad / "experiment.json").write_text("{not json")
+    rows = {e["id"]: e for e in st.list()}
+    assert rows[bad]["status"] == "corrupt" and rows[good]["status"] == "running"
+    assert st.mark_interrupted() == [good]
+    st.delete(bad)
+    assert [e["id"] for e in st.list()] == [good]
+
+
+def test_empty_layer_and_numpy_scalars(tmp_path):
+    st = Store(tmp_path)
+    eid = st.create(_spec(), 1, 4)
+    assert st.layer(eid, 0).shape == (0, 4) and len(st.tokens(eid)) == 0
+    w = st.writer(eid)
+    row = TokenRow(np.int64(0), np.int64(0), np.int64(0), np.int64(0), np.int64(0), np.True_, np.int64(5), "a",
+                   np.float32(0.25))
+    w.append([row], np.zeros((1, 1, 4), np.float16)); w.close()
+    assert st.tokens(eid).token_id.tolist() == [5] and st.tokens(eid).prob[0] == 0.25

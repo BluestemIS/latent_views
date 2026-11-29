@@ -6,6 +6,7 @@ appended), labels.json, cache/.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from dataclasses import asdict, dataclass, field
@@ -106,11 +107,16 @@ class StateWriter:
                              f"{states.dtype} {states.shape}")
         for r in rows:
             d = asdict(r)
-            d["prob"] = None if np.isnan(r.prob) else r.prob
+            d.update(run=int(r.run), set=int(r.set), prompt=int(r.prompt), sample=int(r.sample), pos=int(r.pos),
+                     is_prompt=bool(r.is_prompt), token_id=int(r.token_id),
+                     prob=None if np.isnan(r.prob) else float(r.prob))
             self._tokens.write(json.dumps(d) + "\n")
+        self._tokens.flush()
         for k, f in enumerate(self._files):
             f.write(np.ascontiguousarray(states[k]).tobytes())
+            f.flush()
         self._n += len(rows)
+        self._store._update_meta(self._eid, n_tokens=self._n)  # stays current if the process dies mid-capture
 
     def close(self) -> None:
         self._tokens.close()
@@ -128,7 +134,10 @@ class Store:
         return json.loads((self.root / eid / "experiment.json").read_text())
 
     def _write(self, eid: str, doc: dict) -> None:
-        (self.root / eid / "experiment.json").write_text(json.dumps(doc))
+        path = self.root / eid / "experiment.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(doc))
+        os.replace(tmp, path)
 
     def _update_meta(self, eid: str, **kw) -> None:
         doc = self._read(eid)
@@ -157,12 +166,16 @@ class Store:
 
     def list(self) -> list[dict]:
         out = []
-        for d in sorted(p for p in self.root.iterdir() if (p / "experiment.json").exists()):
-            doc = self._read(d.name)
-            s, m = doc["spec"], doc["meta"]
-            out.append(dict(id=d.name, name=s["name"], type=s["type"], model=s["model"], status=m["status"],
-                            n_tokens=m["n_tokens"], bytes=sum(f.stat().st_size for f in d.rglob("*") if f.is_file()),
-                            created=m["created"], error=m["error"]))
+        for d in sorted(p for p in self.root.iterdir() if p.is_dir() and (p / "experiment.json").exists()):
+            try:
+                doc = self._read(d.name)
+                s, m = doc["spec"], doc["meta"]
+                row = dict(name=s["name"], type=s["type"], model=s["model"], status=m["status"],
+                           n_tokens=m["n_tokens"], created=m["created"], error=m["error"])
+            except (ValueError, KeyError, OSError):  # unreadable: still listed, so it can be deleted
+                row = dict(name=d.name, type=None, model=None, status="corrupt", n_tokens=0, created=None,
+                           error="experiment.json is unreadable")
+            out.append(dict(id=d.name, bytes=sum(f.stat().st_size for f in d.rglob("*") if f.is_file()), **row))
         return out
 
     def set_status(self, eid: str, status: Status, error: str | None = None) -> None:
@@ -171,8 +184,32 @@ class Store:
     def mark_interrupted(self) -> list[str]:
         ids = [e["id"] for e in self.list() if e["status"] == "running"]
         for eid in ids:
+            self._reconcile(eid)
             self.set_status(eid, "interrupted")
         return ids
+
+    def _reconcile(self, eid: str) -> None:
+        """After a crash, cut tokens.jsonl and every L{k}.bin back to the rows all of them hold completely."""
+        d, m = self.root / eid, self.meta(eid)
+        row_bytes = m["d_model"] * 2
+        tok = d / "tokens.jsonl"
+        data = tok.read_bytes() if tok.exists() else b""
+        lines = data[:data.rfind(b"\n") + 1].splitlines(keepends=True)  # drop a truncated last line
+        good = 0
+        for line in lines:
+            try:
+                json.loads(line)
+            except ValueError:
+                break
+            good += 1
+        paths = [d / "states" / f"L{k}.bin" for k in range(m["n_points"])]
+        n = min([good] + [(p.stat().st_size if p.exists() else 0) // row_bytes for p in paths])
+        if tok.exists():
+            tok.write_bytes(b"".join(lines[:n]))
+        for p in paths:
+            if p.exists():
+                os.truncate(p, n * row_bytes)
+        self._update_meta(eid, n_tokens=n)
 
     def delete(self, eid: str) -> None:
         shutil.rmtree(self.root / eid)
@@ -194,6 +231,8 @@ class Store:
 
     def layer(self, eid: str, k: int) -> np.memmap:
         m = self.meta(eid)
+        if m["n_tokens"] == 0:  # np.memmap rejects an empty file
+            return np.empty((0, m["d_model"]), np.float16)
         return np.memmap(self.root / eid / "states" / f"L{k}.bin", np.float16, "r",
                          shape=(m["n_tokens"], m["d_model"]))
 
