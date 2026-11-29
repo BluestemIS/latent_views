@@ -14,8 +14,9 @@
   <h1>latent_views</h1>
   <span id="model" class="model"></span>
   <label class="exp">Experiment <select id="experiment"></select></label>
-  <button id="new-exp" type="button" disabled title="The new-experiment form is not part of this page yet">New experiment</button>
-  <span id="job" class="job" aria-live="polite"></span>
+  <button id="exp-manage" type="button" class="secondary" title="Every experiment with its status and size; delete failed or interrupted ones">All experiments</button>
+  <button id="new-exp" type="button">New experiment</button>
+  <span id="job" class="job" aria-live="polite"><span id="job-text"></span><progress id="job-bar" hidden></progress></span>
 </header>
 <main class="layout">
   <aside class="left panel" aria-label="Sets, runs and map settings">
@@ -40,6 +41,8 @@
     </div>
     <h3>Labels</h3>
     <ul id="labels" class="plain"></ul>
+    <p class="muted small">Select generated text, or shift-drag around points on the map, to label them.</p>
+    <p id="label-note" class="note small" aria-live="polite"></p>
     <h3>Runs</h3>
     <div id="runs"></div>
   </aside>
@@ -65,5 +68,66 @@
   </aside>
 </main>
 <div id="tip" class="tip" hidden></div>
+
+<dialog id="label-dialog" aria-labelledby="ld-title">
+  <h2 id="ld-title">Label</h2>
+  <p id="ld-what" class="small"></p>
+  <label class="row">Add to <select id="ld-target"></select></label>
+  <div id="ld-new">
+    <label class="row">Name <input id="ld-name" type="text" autocomplete="off"></label>
+    <label class="row">Color <input id="ld-color" type="color" value="#2a78d6"></label>
+  </div>
+  <p id="ld-error" class="note small" aria-live="polite"></p>
+  <div class="actions">
+    <button id="ld-cancel" type="button" class="secondary">Cancel</button>
+    <button id="ld-save" type="button">Save</button>
+  </div>
+</dialog>
+
+<dialog id="exp-dialog" aria-labelledby="exp-title">
+  <h2 id="exp-title">Experiments</h2>
+  <ul id="exp-rows" class="plain"></ul>
+  <p id="exp-note" class="note small" aria-live="polite"></p>
+  <div class="actions"><button id="exp-close" type="button" class="secondary">Close</button></div>
+</dialog>
+
+<dialog id="form" aria-labelledby="f-title">
+  <h2 id="f-title">New experiment</h2>
+  <div class="grid">
+    <label>Start from <select id="f-starter"><option value="">blank</option></select></label>
+    <label>Type <select id="f-type">
+      <option value="behavior">behavior (2 sets: a condition and its control)</option>
+      <option value="atlas">atlas (one set per concept group)</option>
+      <option value="discovery">discovery (find modes, optionally pooled)</option>
+    </select></label>
+    <label class="wide">Name <input id="f-name" type="text" autocomplete="off"></label>
+  </div>
+  <h3>Sets</h3>
+  <p class="muted small">One prompt (or item) per line; write \n for a line break inside one.</p>
+  <div id="f-sets"></div>
+  <button id="f-add-set" type="button" class="secondary">Add set</button>
+  <div id="f-pool-box" hidden>
+    <h3>Pool with</h3>
+    <p class="muted small">Done experiments on this model, analysed together with this one.</p>
+    <div id="f-pool"></div>
+  </div>
+  <h3>Generation</h3>
+  <div class="grid">
+    <label>Samples per prompt <input id="f-samples" type="number" min="1" max="16" step="1"></label>
+    <label>Max new tokens <input id="f-max" type="number" min="1" max="512" step="1"></label>
+    <label>Temperature <input id="f-temp" type="number" min="0" max="2" step="0.1"></label>
+    <label>Seed <input id="f-seed" type="number" step="1"></label>
+  </div>
+  <div class="foot">
+    <div class="estimate">
+      <p id="f-estimate" class="small" aria-live="polite"></p>
+      <ul id="f-errors" class="note small"></ul>
+    </div>
+    <div class="actions">
+      <button id="f-cancel" type="button" class="secondary">Cancel</button>
+      <button id="f-start" type="button" disabled>Start</button>
+    </div>
+  </div>
+</dialog>
 </body>
 </html>

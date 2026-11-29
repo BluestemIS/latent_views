@@ -23,13 +23,13 @@ function cssColor(el, name) {
   return getComputedStyle(el).getPropertyValue(name).trim() || '#888';
 }
 
+// Shift-drag draws a lasso: on release, onLasso gets the rows of the points inside the polygon (as projected now).
 // createMap(el, {onHover(row, {x, y}), onClick(row), onLasso(rows)}) ->
 //   {setPoints(view, colors, runsOf), setDim(2|3), highlight(rows), resize(), reset()}
 // view: {coords (x y z per point), rows (one per point), regions ({set: {centroid, nearest}} or null),
 //        center ([3]) and scale (normalisation shared by every filtering of one view; computed when absent)}
 // colors: r g b (0..1) per point. runsOf: run id per point (consecutive points of one run are joined), or null.
 export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso = () => {} } = {}) {
-  void onLasso; // lasso selection is added with labels
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(window.devicePixelRatio || 1);
   renderer.setClearColor(0x000000, 0);
@@ -227,19 +227,85 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
     render();
   }
 
+  // canvas-pixel position of point i (or null when it is outside the view volume)
+  function screen(i, cam, w, h, v) {
+    v.set(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]).project(cam);
+    if (v.z > 1 || v.z < -1) return null;
+    return [((v.x + 1) / 2) * w, ((1 - v.y) / 2) * h];
+  }
+
   // the index of the point nearest to (x, y) in canvas pixels, within PICK_PX, or -1
   function pick(x, y) {
     const cam = camera(), w = el.clientWidth, h = el.clientHeight, v = new THREE.Vector3();
     cam.updateMatrixWorld();
     let best = -1, bd = PICK_PX * PICK_PX;
     for (let i = 0; i < rows.length; i++) {
-      v.set(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]).project(cam);
-      if (v.z > 1 || v.z < -1) continue;
-      const dx = ((v.x + 1) / 2) * w - x, dy = ((1 - v.y) / 2) * h - y, d = dx * dx + dy * dy;
+      const p = screen(i, cam, w, h, v);
+      if (!p) continue;
+      const dx = p[0] - x, dy = p[1] - y, d = dx * dx + dy * dy;
       if (d < bd) { bd = d; best = i; }
     }
     return best;
   }
+
+  // rows of the points whose projection falls inside polygon poly ([[x, y], ...] in canvas pixels)
+  function inside(poly) {
+    const cam = camera(), w = el.clientWidth, h = el.clientHeight, v = new THREE.Vector3(), out = [];
+    cam.updateMatrixWorld();
+    for (let i = 0; i < rows.length; i++) {
+      const p = screen(i, cam, w, h, v);
+      if (!p) continue;
+      let ins = false;
+      for (let a = 0, b = poly.length - 1; a < poly.length; b = a++) {
+        const [xa, ya] = poly[a], [xb, yb] = poly[b];
+        if ((ya > p[1]) !== (yb > p[1]) && p[0] < ((xb - xa) * (p[1] - ya)) / (yb - ya) + xa) ins = !ins;
+      }
+      if (ins) out.push(rows[i]);
+    }
+    return out;
+  }
+
+  // the lasso: captured on the container before the orbit controls see the pointer
+  const lassoSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  lassoSvg.classList.add('lasso');
+  lassoSvg.setAttribute('aria-hidden', 'true');
+  const lassoLine = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+  lassoSvg.appendChild(lassoLine);
+  el.appendChild(lassoSvg);
+  let lasso = null;
+  const local = (e) => {
+    const r = renderer.domElement.getBoundingClientRect();
+    return [e.clientX - r.left, e.clientY - r.top];
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (!e.shiftKey || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    lasso = { id: e.pointerId, pts: [local(e)] };
+    el.setPointerCapture(e.pointerId);
+    lassoSvg.style.display = 'block';
+    lassoLine.setAttribute('points', '');
+  }, true);
+  el.addEventListener('pointermove', (e) => {
+    if (!lasso || e.pointerId !== lasso.id) return;
+    e.stopPropagation();
+    lasso.pts.push(local(e));
+    lassoLine.setAttribute('points', lasso.pts.map((p) => p.join(',')).join(' '));
+  }, true);
+  const endLasso = (e) => {
+    if (!lasso || e.pointerId !== lasso.id) return;
+    e.stopPropagation();
+    const { pts } = lasso;
+    lasso = null;
+    lassoSvg.style.display = 'none';
+    if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    if (e.type === 'pointerup' && pts.length >= 3) {
+      const sel = inside(pts);
+      if (sel.length) onLasso(sel);
+    }
+  };
+  el.addEventListener('pointerup', endLasso, true);
+  el.addEventListener('pointercancel', endLasso, true);
 
   const canvas = renderer.domElement;
   let hovered = -1, queued = null, down = null;

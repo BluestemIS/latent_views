@@ -1,5 +1,6 @@
 // The text pane: one run's prompt and generation as token spans. Generated tokens carry data-row (their token row,
-// the same id the map uses in token mode); prompt tokens are shown dimmed and are not on the map.
+// the same id the map uses in token mode) and data-pos (their position in the run); prompt tokens are shown dimmed
+// and are not on the map. Selecting generated text calls onSelect with the first and last row selected.
 
 function rgb(hex) {
   const n = parseInt(hex.slice(1), 16);
@@ -32,6 +33,7 @@ export function renderRun(el, run, { tint = false, onHover = () => {}, onSelect 
     } else {
       span.className = 'tok';
       span.dataset.row = t.row;
+      span.dataset.pos = t.pos;
       const prob = t.prob == null ? '' : `, p ${t.prob.toFixed(2)}`;
       span.title = `position ${t.pos}${prob}${t.proj == null ? '' : `, projection ${t.proj.toFixed(2)}`}`;
       if (tint && t.proj != null && a && b) {

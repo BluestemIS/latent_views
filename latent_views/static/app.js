@@ -2,6 +2,7 @@
 // set with textContent.
 import { createMap } from './map.js';
 import { renderRun } from './text.js';
+import { createForm, fmtBytes } from './form.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => {
@@ -13,27 +14,33 @@ const el = (tag, cls, text) => {
 
 const METHOD = { diff_means: 'diff. of means', logistic: 'logistic' };
 const VIEW_CACHE = 6;
+const LABEL_COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4', '#008080', '#f032e6', '#9a6324'];
 
 const S = {
   info: null, experiments: [], eid: null, detail: null, runById: new Map(), labels: [],
   layer: 0, mode: 'token', dim: 3, colorBy: 'set', hidden: new Set(),
   view: null, scores: null, selected: null, pinned: null, highlighted: [], drawn: 0,
+  labelsOff: new Set(), pending: null, // label names left out of "color by: label"; the experiment a job is making
 };
 window.__lv = S; // test hook: highlighted, layer, view, mode, dim, drawn
 
 class ApiError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, detail) { super(message); this.status = status; this.detail = detail; }
 }
 
-async function api(path) {
-  const r = await fetch(path);
+// GET path, or {method, body (sent as JSON)}; an error carries the server's sentences (detail, when a list)
+async function api(path, { method = 'GET', body } = {}) {
+  const init = body === undefined ? { method }
+    : { method, body: JSON.stringify(body), headers: { 'content-type': 'application/json' } };
+  const r = await fetch(path, init);
   if (r.ok) return r.json();
-  let msg = `${r.status} ${r.statusText}`;
+  let msg = `${r.status} ${r.statusText}`, detail;
   try {
     const d = (await r.json()).detail;
+    if (Array.isArray(d)) detail = d.map(String);
     msg = Array.isArray(d) ? d.join(' ') : String(d ?? msg);
   } catch { /* not JSON */ }
-  throw new ApiError(r.status, msg);
+  throw new ApiError(r.status, msg, detail);
 }
 
 // ---- small helpers ----------------------------------------------------------------------------------------------
@@ -67,8 +74,10 @@ async function loadExperiments() {
   const sel = $('#experiment');
   sel.replaceChildren();
   for (const e of [...S.experiments].reverse()) {
-    const o = el('option', null, `${e.name} · ${e.type ?? '?'}${e.status === 'done' ? '' : ` · ${e.status}`}`);
+    const o = el('option', e.status === 'done' ? null : 'dim',
+      `${e.name} · ${e.type ?? '?'} · ${fmtBytes(e.bytes)}${e.status === 'done' ? '' : ` · ${e.status}`}`);
     o.value = e.id;
+    if (e.error) o.title = e.error;
     sel.appendChild(o);
   }
   if (!S.experiments.length) {
@@ -78,6 +87,75 @@ async function loadExperiments() {
     sel.disabled = false;
   }
   if (S.eid) sel.value = S.eid;
+  if ($('#exp-dialog').open) renderExpRows();
+}
+
+// ---- the experiment list (status, size, errors; delete for the ones that did not finish) -------------------------
+
+const DELETABLE = new Set(['failed', 'interrupted', 'corrupt']);
+
+function renderExpRows() {
+  const ul = $('#exp-rows');
+  ul.replaceChildren();
+  if (!S.experiments.length) ul.appendChild(el('li', 'muted small', 'No experiments yet.'));
+  for (const e of [...S.experiments].reverse()) {
+    const li = el('li', `exp-row${e.status === 'done' ? '' : ' dim'}${e.id === S.eid ? ' current' : ''}`);
+    li.dataset.id = e.id;
+    const info = el('div', 'exp-info');
+    info.append(el('b', null, e.name), el('div', 'muted small',
+      `${e.type ?? '?'} · ${e.status} · ${fmtBytes(e.bytes)} · ${e.n_tokens.toLocaleString('en')} tokens` +
+      `${e.created ? ` · ${e.created.replace('T', ' ')}` : ''}`));
+    if (e.error) info.appendChild(el('div', 'note small', e.error));
+    const acts = el('div', 'exp-acts');
+    if (e.status !== 'corrupt' && e.id !== S.eid) {
+      const open = el('button', 'secondary mini', 'Open');
+      open.type = 'button';
+      open.addEventListener('click', () => { $('#exp-dialog').close(); openExperiment(e.id); });
+      acts.appendChild(open);
+    }
+    if (DELETABLE.has(e.status)) {
+      acts.appendChild(confirmButton('Delete', 'Confirm', () => deleteExperiment(e.id)));
+    }
+    li.append(info, acts);
+    ul.appendChild(li);
+  }
+}
+
+// a button that asks once more: the first click turns it into `confirmText` for a few seconds
+function confirmButton(text, confirmText, action, cls = 'secondary mini') {
+  const b = el('button', cls, text);
+  b.type = 'button';
+  let armed = 0;
+  b.addEventListener('click', () => {
+    if (!armed) {
+      b.textContent = confirmText;
+      b.classList.add('armed');
+      armed = setTimeout(() => { armed = 0; b.textContent = text; b.classList.remove('armed'); }, 4000);
+      return;
+    }
+    clearTimeout(armed);
+    armed = 0;
+    b.disabled = true;
+    action();
+  });
+  return b;
+}
+
+async function deleteExperiment(id) {
+  $('#exp-note').textContent = '';
+  try {
+    await api(`api/experiments/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  } catch (e) {
+    $('#exp-note').textContent = e.message;
+  }
+  for (const k of [...views.keys()]) if (k.startsWith(`${id}:`)) views.delete(k);
+  await loadExperiments().catch((e) => { $('#exp-note').textContent = e.message; });
+  renderExpRows();
+  if (id !== S.eid) return;
+  const done = S.experiments.filter((e) => e.status === 'done');
+  const next = done[done.length - 1] ?? S.experiments[S.experiments.length - 1];
+  if (next) openExperiment(next.id);
+  else location.reload(); // nothing left to show: start over on an empty page
 }
 
 let openSeq = 0;
@@ -93,7 +171,7 @@ async function openExperiment(eid) {
   if (seq !== openSeq) return;
   ++viewSeq; ++textSeq; // loads started for the experiment shown before are dropped when they complete
   Object.assign(S, { eid, detail, view: null, scores: null, selected: null, pinned: null, highlighted: [],
-    labels: [], hidden: new Set(), mode: detail.spec.type === 'atlas' ? 'run' : 'token' });
+    labels: [], labelsOff: new Set(), hidden: new Set(), mode: detail.spec.type === 'atlas' ? 'run' : 'token' });
   S.runById = new Map(detail.runs.map((r) => [r.run, r]));
   S.layer = Math.min(S.layer, nPoints() - 1);
   $('#experiment').value = eid;
@@ -149,8 +227,10 @@ async function loadView() {
         try {
           v = await api(`api/experiments/${encodeURIComponent(eid)}/view?layer=${layer}&mode=${mode}`);
           prepare(v);
-          views.set(key, v);
-          while (views.size > VIEW_CACHE) views.delete(views.keys().next().value);
+          if (seq === viewSeq) { // a view requested before a labels change embeds the old label scores
+            views.set(key, v);
+            while (views.size > VIEW_CACHE) views.delete(views.keys().next().value);
+          }
         } catch (e) { err = e; }
       }
       if (seq !== viewSeq || eid !== S.eid || mode !== S.mode || layer !== S.layer) {
@@ -218,6 +298,7 @@ function pointColors(v, keep) {
 function labelColors() {
   const out = new Map();
   for (const lab of S.labels) {
+    if (S.labelsOff.has(lab.name)) continue;
     const rgb = hexRgb(lab.color);
     const perRun = new Map();
     for (const [run, start, end] of lab.spans) {
@@ -410,11 +491,171 @@ function renderLabels() {
   }
   for (const lab of S.labels) {
     const li = el('li');
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.checked = !S.labelsOff.has(lab.name);
+    cb.title = 'Show this label when coloring by label';
+    cb.setAttribute('aria-label', `Show label ${lab.name}`);
+    cb.addEventListener('change', () => {
+      if (cb.checked) S.labelsOff.delete(lab.name); else S.labelsOff.add(lab.name);
+      if (S.colorBy === 'label') draw();
+    });
     const sw = el('i', 'sw');
     sw.style.background = lab.color;
-    li.append(sw, el('span', null, lab.name), el('span', 'muted small', ` ${lab.spans.length} spans`));
+    const name = el('span', 'lname', lab.name);
+    const n = lab.spans.reduce((a, [, s0, s1]) => a + s1 - s0 + 1, 0);
+    const count = el('span', 'muted small', ` ${n} tokens`);
+    const rename = el('button', 'link', 'rename');
+    rename.type = 'button';
+    rename.addEventListener('click', () => {
+      const input = el('input', 'rename');
+      input.type = 'text';
+      input.value = lab.name;
+      input.setAttribute('aria-label', `New name for label ${lab.name}`);
+      name.replaceWith(input);
+      input.focus();
+      input.select();
+      let done = false;
+      const finish = (save) => {
+        if (done) return;
+        done = true;
+        const v = input.value.trim();
+        if (!save || !v || v === lab.name) return renderLabels();
+        const wasOff = S.labelsOff.delete(lab.name);
+        saveLabels(S.labels.map((l) => (l === lab ? { ...l, name: v } : l)))
+          .then((ok) => { if (ok && wasOff) S.labelsOff.add(v); renderLabels(); });
+      };
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') finish(true);
+        else if (e.key === 'Escape') finish(false);
+      });
+      input.addEventListener('blur', () => finish(true));
+    });
+    const del = confirmButton('delete', 'confirm', () => saveLabels(S.labels.filter((l) => l !== lab)), 'link');
+    li.append(cb, sw, name, count, rename, del);
     ul.appendChild(li);
   }
+}
+
+// ---- labels: from a text selection or a lasso, saved with PUT (which drops the server's cached views and scores) --
+
+// spans [run, start_pos, end_pos] of consecutive generated positions, from {run: [pos, ...]}
+function toSpans(byRun) {
+  const out = [];
+  for (const [run, ps] of [...byRun].sort((a, b) => a[0] - b[0])) {
+    const sorted = [...new Set(ps)].sort((a, b) => a - b);
+    let s0 = sorted[0], prev = sorted[0];
+    for (const p of sorted.slice(1)) {
+      if (p !== prev + 1) { out.push([run, s0, prev]); s0 = p; }
+      prev = p;
+    }
+    if (sorted.length) out.push([run, s0, prev]);
+  }
+  return out;
+}
+
+const firstGen = (r) => r.n_rows - r.n_generated; // a run's prompt tokens come first
+
+// lassoed map rows: token rows (token mode) or runs (run mode) -> spans over generated tokens only
+function spansOfRows(rows, runMode) {
+  const byRun = new Map();
+  const add = (run, p) => { if (!byRun.has(run)) byRun.set(run, []); byRun.get(run).push(p); };
+  for (const x of rows) {
+    if (runMode) {
+      const r = S.runById.get(x);
+      if (r) for (let p = firstGen(r); p < r.n_rows; p++) add(x, p);
+      continue;
+    }
+    const r = S.runById.get(runOfRow(x));
+    if (!r) continue;
+    const p = x - r.first_row;
+    if (p >= firstGen(r) && p < r.n_rows) add(r.run, p);
+  }
+  return toSpans(byRun);
+}
+
+function mergeSpans(a, b) {
+  const byRun = new Map();
+  for (const [run, s0, s1] of [...a, ...b]) {
+    if (!byRun.has(run)) byRun.set(run, []);
+    for (let p = s0; p <= s1; p++) byRun.get(run).push(p);
+  }
+  return toSpans(byRun);
+}
+
+let labelSpans = [];
+function openLabelDialog(spans) {
+  if (!spans.length) return;
+  labelSpans = spans;
+  const n = spans.reduce((a, [, s0, s1]) => a + s1 - s0 + 1, 0), runs = new Set(spans.map((x) => x[0])).size;
+  $('#ld-what').textContent = `${n} token${n === 1 ? '' : 's'} in ${runs} run${runs === 1 ? '' : 's'}`;
+  const sel = $('#ld-target');
+  sel.replaceChildren(el('option', null, 'a new label'));
+  sel.firstChild.value = '';
+  S.labels.forEach((l, i) => {
+    const o = el('option', null, l.name);
+    o.value = String(i);
+    sel.appendChild(o);
+  });
+  sel.value = '';
+  $('#ld-new').hidden = false;
+  $('#ld-name').value = '';
+  const used = new Set(S.labels.map((l) => l.color.toLowerCase()));
+  $('#ld-color').value = LABEL_COLORS.find((c) => !used.has(c)) ?? LABEL_COLORS[S.labels.length % LABEL_COLORS.length];
+  $('#ld-error').textContent = '';
+  $('#ld-save').disabled = false;
+  $('#label-dialog').showModal();
+  $('#ld-name').focus();
+}
+
+async function saveLabelDialog() {
+  const target = $('#ld-target').value, err = $('#ld-error');
+  let next;
+  if (target === '') {
+    const name = $('#ld-name').value.trim();
+    if (!name) { err.textContent = 'The label needs a name.'; return; }
+    if (S.labels.some((l) => l.name === name)) {
+      err.textContent = `There is already a label '${name}': choose it under "Add to", or use another name.`;
+      return;
+    }
+    next = [...S.labels, { name, color: $('#ld-color').value, spans: labelSpans }];
+  } else {
+    const i = Number(target);
+    next = S.labels.map((l, k) => (k === i ? { ...l, spans: mergeSpans(l.spans, labelSpans) } : l));
+  }
+  $('#ld-save').disabled = true;
+  if (await saveLabels(next, err)) {
+    $('#label-dialog').close();
+    getSelection()?.removeAllRanges();
+  } else {
+    $('#ld-save').disabled = false;
+  }
+}
+
+// PUT the whole label list; on success the views and scores are reloaded (they embed label scores). Errors go to
+// `note` (the left panel's by default). Returns whether it was saved.
+async function saveLabels(next, note = $('#label-note')) {
+  const eid = S.eid;
+  note.textContent = '';
+  let saved;
+  try {
+    saved = await api(`api/experiments/${encodeURIComponent(eid)}/labels`, { method: 'PUT', body: next });
+  } catch (e) {
+    note.textContent = e.message;
+    return false;
+  }
+  if (eid !== S.eid) return true;
+  S.labels = saved;
+  const names = new Set(saved.map((l) => l.name));
+  for (const n of [...S.labelsOff]) if (!names.has(n)) S.labelsOff.delete(n);
+  renderLabels();
+  for (const k of [...views.keys()]) if (k.startsWith(`${eid}:`)) views.delete(k);
+  ++viewSeq; // a view in flight was computed with the old labels: it is fetched again
+  S.scores = null;
+  draw(); // the points stay where they are; label colors change now, label scores when the view returns
+  loadScores();
+  loadView();
+  return true;
 }
 
 function renderRuns() {
@@ -522,6 +763,7 @@ async function loadText(row = null) {
   textViews = data.map((d, i) => {
     const r = S.runById.get(d.run);
     const div = el('div', 'run');
+    div.dataset.run = d.run;
     box.appendChild(div);
     const auto = i === 1 && d.run === otherCondition(S.selected);
     const title = `${i === 1 ? (auto ? 'Same prompt, other condition: ' : 'Pinned: ') : ''}${setName(r.set)} · ` +
@@ -529,7 +771,10 @@ async function loadText(row = null) {
     return renderRun(div, d, {
       tint: two, colors: [setColor(0), setColor(1)], scale, title,
       onHover: (row) => hoverRow(row == null ? null : (S.mode === 'token' ? row : d.run)),
-      onSelect: () => {}, // labels from a text selection are added with labels
+      onSelect: (r0, r1) => { // token rows of this run: positions from its first row, generated tokens only
+        const lo = Math.max(r0 - r.first_row, firstGen(r)), hi = Math.min(r1 - r.first_row, r.n_rows - 1);
+        if (lo <= hi) openLabelDialog([[d.run, lo, hi]]);
+      },
     });
   });
   if (two) {
@@ -590,21 +835,37 @@ function onMapClick(row) {
 
 // ---- job progress -----------------------------------------------------------------------------------------------
 
-let wasBusy = false;
+let wasBusy = false, jobBusy = false, polling = false;
 async function pollJob() {
+  if (polling) return;
+  polling = true;
+  try { await pollOnce(); } finally { polling = false; }
+}
+
+async function pollOnce() {
   let s;
   try { s = await api('api/job'); } catch { return; }
-  const j = $('#job');
+  const text = $('#job-text'), bar = $('#job-bar');
   if (s.stage) {
-    j.textContent = `${s.stage}${s.total ? ` ${s.done}/${s.total}` : ''} · ${s.eid}`;
-    j.className = 'job busy';
+    const name = S.experiments.find((e) => e.id === s.eid)?.name ?? s.eid;
+    text.textContent = `${s.stage}${s.total ? ` ${s.done}/${s.total}` : ''} · ${name}`;
+    $('#job').className = 'job busy';
+    bar.hidden = false;
+    if (s.total) { bar.max = s.total; bar.value = s.done; } else bar.removeAttribute('value');
   } else {
-    j.textContent = s.error ? `Last job failed: ${s.error}` : '';
-    j.className = s.error ? 'job error' : 'job';
+    text.textContent = s.error ? `Last job failed: ${s.error}` : '';
+    $('#job').className = s.error ? 'job error' : 'job';
+    bar.hidden = true;
   }
   const busy = Boolean(s.stage);
-  if (wasBusy && !busy) {
+  jobBusy = busy;
+  form.jobChanged(busy);
+  if (!busy && (wasBusy || S.pending)) {
+    wasBusy = false;
     await loadExperiments().catch(() => {});
+    const id = S.pending, row = S.experiments.find((e) => e.id === id);
+    if (id && row?.status !== 'running') S.pending = null; // (a status read before the job started says idle)
+    if (id && row?.status === 'done') return openExperiment(id);
     if (S.eid && (viewFailed || S.detail?.meta.status !== 'done' || !S.scores)) openExperiment(S.eid);
   }
   wasBusy = busy;
@@ -612,7 +873,26 @@ async function pollJob() {
 
 // ---- wiring -----------------------------------------------------------------------------------------------------
 
-const map = createMap($('#map'), { onHover: onMapHover, onClick: onMapClick, onLasso: () => {} });
+const map = createMap($('#map'), { onHover: onMapHover, onClick: onMapClick,
+  onLasso: (rows) => openLabelDialog(spansOfRows(rows, S.mode === 'run')) });
+const form = createForm({
+  api,
+  context: () => ({ model: S.info?.model, experiments: S.experiments, busy: jobBusy }),
+  onStarted: (id) => { S.pending = id; loadExperiments().catch(() => {}); pollJob(); },
+});
+
+$('#new-exp').addEventListener('click', () => form.open());
+$('#exp-manage').addEventListener('click', async () => {
+  $('#exp-note').textContent = '';
+  await loadExperiments().catch((e) => { $('#exp-note').textContent = e.message; });
+  renderExpRows();
+  $('#exp-dialog').showModal();
+});
+$('#exp-close').addEventListener('click', () => $('#exp-dialog').close());
+$('#ld-target').addEventListener('change', (e) => { $('#ld-new').hidden = e.target.value !== ''; });
+$('#ld-cancel').addEventListener('click', () => $('#label-dialog').close());
+$('#ld-save').addEventListener('click', saveLabelDialog);
+$('#ld-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveLabelDialog(); } });
 
 let textTimer = 0;
 $('#layer').addEventListener('input', (e) => {
@@ -666,6 +946,6 @@ async function init() {
   if (first) await openExperiment(first.id);
   else showMessage('No experiments yet.');
   pollJob();
-  setInterval(pollJob, 2000);
+  setInterval(pollJob, 1000);
 }
 init();

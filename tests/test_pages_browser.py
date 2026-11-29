@@ -205,3 +205,263 @@ def test_unscored_reason_shown(browser, make_experiment, tmp_path):
         readout_has(pg, "not scored: needs at least 2 groups")
         assert "0." not in pg.inner_text("#readout ul")  # no accuracy or control figure for it
     check(browser, app, act)
+
+
+# ---- labels, the new-experiment form and the experiment list ------------------------------------------------------
+
+def reset_labels(pg, url, eid):
+    r = pg.request.put(f"{url}api/experiments/{eid}/labels", data="[]", headers={"content-type": "application/json"})
+    assert r.ok, r.text()
+
+
+def get_labels(pg, url, eid):
+    return pg.request.get(f"{url}api/experiments/{eid}/labels").json()
+
+
+SELECT_TOKENS = """([a, b]) => {
+    const t = document.querySelector('#text .run').querySelectorAll('[data-row]');
+    const r = document.createRange();
+    r.setStart(t[a].firstChild, 0);
+    r.setEnd(t[b].firstChild, t[b].textContent.length);
+    const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+    t[b].dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+}"""
+
+
+def label_text_selection(pg, name, a=2, b=4):
+    """Select generated tokens a..b of the first run in the text pane and save them as a new label `name`;
+    returns (run, pos of token a, pos of token b)."""
+    pg.click("#runs li >> nth=0")
+    pg.wait_for_selector("#text .run [data-row]")
+    first = pg.locator("#text .run").first
+    run = int(first.get_attribute("data-run"))
+    toks = first.locator("[data-row]")
+    pos = [int(toks.nth(i).get_attribute("data-pos")) for i in (a, b)]
+    pg.evaluate(SELECT_TOKENS, [a, b])
+    pg.wait_for_selector("#label-dialog[open]")
+    assert "3 tokens in 1 run" in pg.inner_text("#ld-what")
+    pg.fill("#ld-name", name)
+    pg.click("#ld-save")
+    pg.wait_for_selector(f"#labels li:has-text('{name}')")
+    return run, pos[0], pos[1]
+
+
+def test_label_from_text(browser, app):
+    app, store, eid = app
+
+    def act(pg, url, w):
+        reset_labels(pg, url, eid)
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        run, p0, p1 = label_text_selection(pg, "test")
+        assert p0 >= 3  # generated tokens only: the run's 3 prompt tokens come first
+        labels = get_labels(pg, url, eid)
+        assert [(lab["name"], lab["spans"]) for lab in labels] == [("test", [[run, p0, p1]])]
+        assert not pg.is_visible("#label-dialog")
+        readout_has(pg, "test")  # the views were recomputed: the label's separability is listed
+        pg.select_option("#color-by", "label")
+        pg.click("#labels button:has-text('rename')")
+        pg.fill("#labels input.rename", "renamed")
+        pg.press("#labels input.rename", "Enter")
+        pg.wait_for_selector("#labels li:has-text('renamed')")
+        assert [lab["name"] for lab in get_labels(pg, url, eid)] == ["renamed"]
+        pg.click("#labels button:has-text('delete')")
+        pg.click("#labels button:has-text('confirm')")  # deleting asks once more
+        pg.wait_for_selector("#labels li:has-text('No labels yet')")
+        assert get_labels(pg, url, eid) == []
+    check(browser, app, act)
+
+
+def test_label_from_lasso(browser, app):
+    app, store, eid = app
+
+    def act(pg, url, w):
+        reset_labels(pg, url, eid)
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        box = pg.locator("#map canvas").bounding_box()
+        cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        r = 0.3 * min(box["width"], box["height"])
+        pg.keyboard.down("Shift")
+        pg.mouse.move(cx - r, cy - r)
+        pg.mouse.down()
+        for x, y in ((cx + r, cy - r), (cx + r, cy + r), (cx - r, cy + r)):
+            pg.mouse.move(x, y, steps=6)
+        pg.mouse.up()
+        pg.keyboard.up("Shift")
+        pg.wait_for_selector("#label-dialog[open]")
+        assert "token" in pg.inner_text("#ld-what")
+        pg.fill("#ld-name", "lasso")
+        pg.click("#ld-save")
+        pg.wait_for_selector("#labels li:has-text('lasso')")
+        spans = get_labels(pg, url, eid)[0]["spans"]
+        assert len(spans) >= 1
+        assert all(3 <= s <= e <= 8 for _, s, e in spans), spans  # generated positions 3..8 only
+    check(browser, app, act)
+
+
+def test_label_while_job_runs(browser, synthetic_store):
+    """A labels PUT drops the cached views; while a job holds the GPU the recompute answers 409: the map shows the
+    server's sentence, and the view comes back when the job ends."""
+    store, eid, _ = synthetic_store
+    status = {"eid": "other", "stage": None, "done": 0, "total": 0, "error": None}
+    jobs = SimpleNamespace(busy=False, status=lambda: dict(status))
+    app = server.make_app(stub_rt(), store, jobs)
+
+    def act(pg, url, w):
+        reset_labels(pg, url, eid)
+        jobs.busy, status["stage"] = False, None
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        readout_has(pg, "A vs B: 0")  # scored before the job starts
+        jobs.busy, status["stage"] = True, "capture"
+        label_text_selection(pg, "busy")
+        pg.wait_for_function("document.getElementById('message').textContent.includes('A job is running')")
+        assert pg.is_visible("#message")
+        pg.wait_for_function("document.getElementById('job').textContent.includes('capture')")  # the poll saw it
+        jobs.busy, status["stage"] = False, None
+        pg.wait_for_function("!document.getElementById('message').textContent", timeout=10000)
+        readout_has(pg, "busy")
+        assert pg.evaluate("window.__lv.drawn") > 0
+    check(browser, app, act, allow=("status of 409",))
+
+
+def test_form_validation_and_estimate(browser, app):
+    app, store, eid = app
+
+    def act(pg, url, w):
+        pg.goto(url)
+        view_shown(pg)
+        pg.click("#new-exp")
+        pg.wait_for_selector("#form[open]")
+        pg.select_option("#f-starter", "persona")
+        assert pg.input_value("#f-name") == "Pirate persona"
+        pg.wait_for_function("document.getElementById('f-estimate').textContent.includes('tokens')")
+        pg.wait_for_function("!document.getElementById('f-start').disabled")
+        prompts = pg.locator("#f-sets textarea.prompts").first
+        good = prompts.input_value()
+        lines = good.split("\n")
+        assert len(lines) == 20
+        prompts.fill("\n".join(lines[:1] + [""] + lines[2:]))
+        pg.wait_for_function("document.getElementById('f-errors').textContent.includes('empty prompt')")
+        assert pg.is_disabled("#f-start")
+        prompts.fill(good)
+        pg.wait_for_function("!document.getElementById('f-start').disabled")
+        assert pg.inner_text("#f-errors") == ""
+        est = pg.inner_text("#f-estimate")
+        assert "MB" in est and "free" in est, est
+        pg.select_option("#f-type", "discovery")  # the pool lists done experiments on this model
+        pg.wait_for_selector(f"#f-pool input[value='{eid}']")
+        pg.select_option("#f-starter", "atlas")  # atlas sets: a template and one item per line
+        assert pg.input_value("#f-sets input.template >> nth=0") == "Write a short paragraph about {item}."
+        pg.wait_for_function("!document.getElementById('f-start').disabled")
+        pg.click("#f-cancel")
+        assert not pg.is_visible("#form")
+    check(browser, app, act)
+
+
+def test_form_disk_rule(browser, app, monkeypatch):
+    """When the run would leave less than the reserve free, the estimate's sentence is listed and Start stays off."""
+    app, store, eid = app
+    monkeypatch.setattr(server, "free_bytes", lambda path: server.RESERVE_BYTES + 1000)
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.click("#new-exp")
+        pg.select_option("#f-starter", "persona")
+        pg.wait_for_function("document.getElementById('f-errors').textContent.includes('Not enough disk space')")
+        assert pg.is_disabled("#f-start")
+    check(browser, app, act)
+
+
+class FakeJobs:
+    """Jobs that 'capture' a synthetic experiment in three progress steps, 0.4 s apart."""
+
+    def __init__(self, store, make):
+        self.store, self.make = store, make
+        self._status = dict(eid=None, stage=None, done=0, total=0, error=None)
+
+    @property
+    def busy(self):
+        return self._status["stage"] is not None
+
+    def status(self):
+        return dict(self._status)
+
+    def start(self, spec):
+        eid, _ = self.make(self.store, name=spec.name, status="running", seed=7)
+        self._status = dict(eid=eid, stage="capture", done=0, total=3, error=None)
+
+        def run():
+            for i in range(1, 4):
+                time.sleep(0.4)
+                self._status["done"] = i
+            self.store.set_status(eid, "done")
+            self._status["stage"] = None
+        threading.Thread(target=run, daemon=True).start()
+        return eid
+
+    def delete(self, eid):
+        self.store.delete(eid)
+
+
+def test_start_shows_progress_and_opens(browser, synthetic_store, make_experiment):
+    store, eid, _ = synthetic_store
+    app = server.make_app(stub_rt(), store, FakeJobs(store, make_experiment))
+
+    def act(pg, url, w):
+        pg.goto(url)
+        view_shown(pg)
+        pg.click("#new-exp")
+        pg.select_option("#f-starter", "persona")
+        pg.fill("#f-name", f"fresh {w}")
+        pg.wait_for_function("!document.getElementById('f-start').disabled")
+        pg.click("#f-start")
+        pg.wait_for_selector("#form", state="hidden")  # closed once the server accepted the spec
+        pg.wait_for_function("document.getElementById('job').textContent.includes('capture')")
+        pg.wait_for_function(f"window.__lv.detail && window.__lv.detail.spec.name === 'fresh {w}'", timeout=10000)
+        view_shown(pg)
+    check(browser, app, act)
+
+
+@pytest.fixture
+def app_with_interrupted(synthetic_store, make_experiment):
+    store, eid, _ = synthetic_store
+    make_experiment(store, name="cut short", status="running", seed=3)
+    return server.make_app(stub_rt(), store), store, make_experiment  # make_app marks it interrupted
+
+
+def test_interrupted_experiment_deletable(browser, app_with_interrupted):
+    app, store, make = app_with_interrupted
+
+    def act(pg, url, w):
+        if not any(e["status"] == "interrupted" for e in store.list()):  # the first viewport deleted it
+            make(store, name="cut short", status="running", seed=3)
+            store.mark_interrupted()
+        bad, = [e["id"] for e in store.list() if e["status"] == "interrupted"]
+        failed, _ = make(store, name="broke", status="failed", seed=4)
+        store.set_status(failed, "failed", "out of memory")
+        pg.goto(url)
+        view_shown(pg)
+        assert "interrupted" in pg.inner_text(f"#experiment option[value='{bad}']")
+        pg.click("#exp-manage")
+        pg.wait_for_selector("#exp-dialog[open]")
+        row = pg.locator(f"#exp-rows li[data-id='{bad}']")
+        assert "interrupted" in row.inner_text() and "dim" in row.get_attribute("class")
+        assert "out of memory" in pg.inner_text(f"#exp-rows li[data-id='{failed}']")
+        assert "KB" in row.inner_text() or "MB" in row.inner_text()  # its size
+        row.locator("button:has-text('Delete')").click()
+        row.locator("button:has-text('Confirm')").click()
+        pg.wait_for_selector(f"#exp-rows li[data-id='{bad}']", state="detached")
+        assert bad not in [e["id"] for e in store.list()]
+        assert pg.locator(f"#experiment option[value='{bad}']").count() == 0
+        pg.locator(f"#exp-rows li[data-id='{failed}'] button:has-text('Delete')").click()
+        pg.locator(f"#exp-rows li[data-id='{failed}'] button:has-text('Confirm')").click()
+        pg.wait_for_selector(f"#exp-rows li[data-id='{failed}']", state="detached")
+        pg.click("#exp-close")
+    check(browser, app, act)
