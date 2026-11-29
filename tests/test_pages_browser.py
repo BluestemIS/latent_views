@@ -6,6 +6,8 @@ Skipped without Playwright's Chromium (`uv run playwright install chromium` once
     uv run pytest -m browser
 """
 import asyncio
+import json
+import re
 import socket
 import threading
 import time
@@ -162,6 +164,7 @@ def test_atlas_map_and_errors(browser, make_experiment, tmp_path):
         assert pg.evaluate("window.__lv.mode") == "run"  # atlas experiments open in run mode
         assert pg.locator("#map .centroid").count() == 5
         assert pg.locator("#map .centroid", has_text="cities").count() == 1
+        assert pg.is_hidden("#tab-divergence") and pg.is_visible("#tab-discovery")  # 5 sets: no divergence
         pg.click("#sets input[type=checkbox] >> nth=0")  # hide a set: its points leave the map
         pg.wait_for_function("window.__lv.drawn === 16")
         slow["on"] = True
@@ -511,3 +514,178 @@ def test_delete_done_experiments(browser, synthetic_store, make_experiment):
         pg.wait_for_function("id => window.__lv.eid && window.__lv.eid !== id", arg=older)
         assert older not in [e["id"] for e in store.list()]
     check(browser, app, act, allow=("status of 409",))
+
+
+# ---- divergence, discovery and the cluster overlay ----------------------------------------------------------------
+
+def tab_active(pg, name):
+    pg.wait_for_function("t => window.__lv.tab === t", arg=name)
+    assert pg.get_attribute(f"#tab-{name}", "aria-selected") == "true"
+
+
+def test_divergence_tab(browser, app):
+    app, store, eid = app
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        option = pg.locator("#color-by option[value=cluster]")
+        assert option.is_disabled() and "not run" in option.inner_text()  # no discovery file yet
+        pg.click("#tab-divergence")
+        tab_active(pg, "divergence")
+        pg.wait_for_function("window.__lv.divergence && window.__lv.divergence.length === 4")
+        assert pg.is_hidden("#map")
+        assert "layer" in pg.inner_text("#div-legend").lower()
+        g = pg.evaluate("window.__lv.divGeom")  # the cells' box in canvas CSS pixels, 4 layers x 6 positions
+        box = pg.locator("#div-canvas").bounding_box()
+        x, y = box["x"] + g["x0"] + 4.5 * g["cw"], box["y"] + g["y0"] + 0.5 * g["ch"]  # top row: the last layer
+        pg.mouse.move(x, y)
+        pg.wait_for_selector("#tip:not([hidden])")
+        tip = pg.inner_text("#tip")
+        m = re.search(r"L(\d+) · pos (\d+)", tip)
+        assert m, tip
+        layer, pos = int(m[1]), int(m[2])
+        assert (layer, pos) == (3, 4)
+        value = pg.evaluate("window.__lv.divergence[3][4]")
+        assert f"{value:.2f}" in tip
+        pg.mouse.click(x, y)
+        tab_active(pg, "map")
+        pg.wait_for_function("window.__lv.layer === 3")
+        view_shown(pg)
+        assert pg.input_value("#layer") == "3"
+        pg.click("#tab-divergence")  # the tokens at that position, one per run of each set
+        pg.wait_for_function("document.querySelectorAll('#div-tokens li').length === 16")
+        text = pg.inner_text("#div-tokens")
+        assert "pos 4" in text and "t7" in text  # generated position 4 is token 7 of a run (3 prompt tokens)
+        assert pg.locator("#div-tokens h4").count() == 2  # one group per set
+    check(browser, app, act)
+
+
+def test_divergence_null_cells(browser, make_experiment, tmp_path):
+    """Set B's runs stop after 3 tokens: its later positions have no value (null), drawn empty, not as zero."""
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    eid, _ = make_experiment(store, gen_lens={r: 3 for r in range(8, 16)})
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.click("#tab-divergence")
+        pg.wait_for_function("window.__lv.divergence && window.__lv.divergence.length === 4")
+        vals = pg.evaluate("window.__lv.divergence")
+        assert vals[0][5] is None and vals[0][0] is not None
+        alpha = pg.evaluate("""([l, p]) => {
+            const g = window.__lv.divGeom, c = document.getElementById('div-canvas'), d = devicePixelRatio;
+            const at = (l, p) => c.getContext('2d').getImageData(
+                Math.round((g.x0 + (p + 0.5) * g.cw) * d), Math.round((g.y0 + (3 - l + 0.5) * g.ch) * d), 1, 1).data[3];
+            return [at(l, p), at(0, 0)]; }""", [0, 5])
+        assert alpha == [0, 255]  # the null cell is left empty; a cell with a value is filled
+        box = pg.locator("#div-canvas").bounding_box()
+        g = pg.evaluate("window.__lv.divGeom")
+        pg.mouse.move(box["x"] + g["x0"] + 5.5 * g["cw"], box["y"] + g["y0"] + 3.5 * g["ch"])
+        pg.wait_for_selector("#tip:not([hidden])")
+        assert "no value" in pg.inner_text("#tip")
+    check(browser, app, act)
+
+
+@pytest.fixture
+def app_with_discovery(discovery_store):
+    store, eid = discovery_store
+    return server.make_app(stub_rt(), store), store, eid
+
+
+def discovery_doc(store, eid, k=8):
+    return json.loads((store.cache_dir(eid) / f"discovery-token-k{k}.json").read_text())
+
+
+def test_discovery_tab(browser, app_with_discovery):
+    app, store, eid = app_with_discovery
+    doc = discovery_doc(store, eid)
+    stable = [(L, c) for L, layer in enumerate(doc["layers"]) for c in layer if c["stable"]]
+    assert stable and doc["links"]  # the synthetic data has findings to show
+    L, c = max(stable, key=lambda x: (x[1]["size"], x[0]))
+    at_layer = [x for x in doc["layers"][L] if x["stable"]]
+
+    def act(pg, url, w):
+        reset_labels(pg, url, eid)
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.click("#tab-discovery")
+        tab_active(pg, "discovery")
+        pg.wait_for_selector("#flow rect.band")
+        assert pg.locator("#flow rect.band").count() == len(stable)  # stable clusters only, every layer
+        assert pg.locator("#flow path.link").count() == len(doc["links"])
+        pg.click(f"#flow rect.band[data-layer='{L}'][data-id='{c['id']}']")
+        pg.wait_for_selector(f"#clusters li.cluster.sel[data-id='{c['id']}']")
+        assert pg.locator("#clusters li.cluster").count() == len(at_layer)
+        item = pg.locator(f"#clusters li.cluster[data-id='{c['id']}']")
+        text = item.inner_text()
+        assert c["top_tokens"][0][0] in text and c["tag"] in text and str(c["size"]) in text
+        assert item.locator(".passage").count() >= 1 and item.locator(".passage .hit").count() >= 1
+        item.locator("button:has-text('Save as label')").click()
+        pg.wait_for_selector("#label-dialog[open]")
+        assert f"{c['size']} tokens" in pg.inner_text("#ld-what")
+        pg.click("#ld-save")
+        pg.wait_for_selector("#label-dialog", state="hidden")
+        labels = get_labels(pg, url, eid)
+        assert len(labels) == 1 and labels[0]["color"].startswith("#") and len(labels[0]["color"]) == 7
+        assert sum(e - s + 1 for _, s, e in labels[0]["spans"]) == c["size"]  # every member token row
+        item = pg.locator(f"#clusters li.cluster[data-id='{c['id']}']")
+        assert "as of the last discovery run" in pg.inner_text("#discovery")
+        item.locator("button:has-text('Show on map')").click()
+        tab_active(pg, "map")
+        pg.wait_for_function(f"window.__lv.layer === {L} && window.__lv.marked.length === {c['size']}")
+        view_shown(pg)
+        pg.click("#tab-discovery")  # k 32 has not run: run it from here, follow the job, then show it
+        pg.click("#disc-k button[data-k='32']")
+        if not (store.cache_dir(eid) / "discovery-token-k32.json").exists():
+            pg.wait_for_selector("#disc-run:visible")
+            pg.click("#disc-run")
+        pg.wait_for_selector("#flow rect.band, #flow .empty", timeout=20000)
+        assert (store.cache_dir(eid) / "discovery-token-k32.json").exists()
+        assert pg.is_hidden("#disc-run")
+    check(browser, app, act)
+
+
+def test_color_by_cluster(browser, app_with_discovery):
+    app, store, eid = app_with_discovery
+    doc = discovery_doc(store, eid)
+    L = max(range(len(doc["layers"])), key=lambda k: sum(c["stable"] for c in doc["layers"][k]))
+    layer = doc["layers"][L]
+    assert any(c["stable"] for c in layer) and not all(c["stable"] for c in layer)
+    members = {str(c["id"]): c for c in layer}
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.fill("#layer", str(L))
+        pg.dispatch_event("#layer", "input")
+        view_shown(pg)
+        assert not pg.is_disabled("#color-by option[value=cluster]")
+        pg.select_option("#color-by", "cluster")
+        pg.wait_for_function(f"window.__lv.drawnColors && window.__lv.drawnColors.key === 'cluster:token:8:{L}'")
+        assert "grey" in pg.inner_text("#color-note")
+        got = pg.evaluate("""() => { const d = window.__lv.drawnColors, out = {};
+            d.rows.forEach((r, i) => { out[r] = d.rgb.slice(3 * i, 3 * i + 3); }); return out; }""")
+        grey = pg.evaluate("""() => { const h = getComputedStyle(document.documentElement).getPropertyValue('--muted')
+            .trim().slice(1); const n = parseInt(h, 16); return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255,
+            (n & 255) / 255]; }""")
+        rows = pg.request.get(f"{url}api/experiments/{eid}/discovery/members?variant=token&k=8&layer={L}").json()
+        assert set(rows) == set(members)
+        def close(a, b):
+            return all(abs(x - y) < 1e-3 for x, y in zip(a, b))
+        stable_colors = set()
+        for cid, rs in rows.items():
+            for r in rs:
+                if members[cid]["stable"]:
+                    assert not close(got[str(r)], grey)
+                    stable_colors.add(tuple(round(x, 3) for x in got[str(r)]))
+                else:
+                    assert close(got[str(r)], grey), (cid, r)  # unstable members are grey
+        assert len(stable_colors) == sum(c["stable"] for c in layer)  # one color per stable cluster
+    check(browser, app, act)

@@ -66,3 +66,14 @@ def synthetic_store(tmp_path):
     store = Store(tmp_path / "data")
     eid, direction = _make_experiment(store)
     return store, eid, direction
+
+
+@pytest.fixture
+def discovery_store(synthetic_store):
+    """synthetic_store with discovery results for variant token, k 8 and 16 (from discovery.discover; ~0.5 s), and
+    none for k 32. Returns (store, eid)."""
+    from latent_views.dataset import Dataset
+    from latent_views.discovery import discover
+    store, eid, _ = synthetic_store
+    discover(Dataset.open(store, eid), store, eid, ks=(8, 16), variant="token")
+    return store, eid

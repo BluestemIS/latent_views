@@ -3,6 +3,7 @@
 import { createMap } from './map.js';
 import { renderRun } from './text.js';
 import { createForm, fmtBytes } from './form.js';
+import { createTabs } from './tabs.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => {
@@ -21,8 +22,11 @@ const S = {
   layer: 0, mode: 'token', dim: 3, colorBy: 'set', hidden: new Set(),
   view: null, scores: null, selected: null, pinned: null, highlighted: [], drawn: 0,
   labelsOff: new Set(), pending: null, // label names left out of "color by: label"; the experiment a job is making
+  tab: 'map', marked: [], markedWhat: '', // token rows shown on the map from the Discovery tab, and what they are
+  disc: { variant: 'token', k: 8 }, // the discovery result the Discovery tab and "color by: cluster" use
+  drawnColors: null, // {key, rows, rgb}: the colors last drawn (test hook)
 };
-window.__lv = S; // test hook: highlighted, layer, view, mode, dim, drawn
+window.__lv = S; // test hook: highlighted, layer, view, mode, dim, drawn, tab, marked, drawnColors, divergence
 
 class ApiError extends Error {
   constructor(status, message, detail) { super(message); this.status = status; this.detail = detail; }
@@ -175,8 +179,10 @@ async function openExperiment(eid) {
   if (seq !== openSeq) return;
   ++viewSeq; ++textSeq; // loads started for the experiment shown before are dropped when they complete
   Object.assign(S, { eid, detail, view: null, scores: null, selected: null, pinned: null, highlighted: [],
-    labels: [], labelsOff: new Set(), hidden: new Set(), mode: detail.spec.type === 'atlas' ? 'run' : 'token' });
+    labels: [], labelsOff: new Set(), hidden: new Set(), mode: detail.spec.type === 'atlas' ? 'run' : 'token',
+    marked: [], markedWhat: '' });
   S.runById = new Map(detail.runs.map((r) => [r.run, r]));
+  S.runStarts = detail.runs.map((r) => [r.first_row, r.run]).sort((a, b) => a[0] - b[0]);
   S.layer = Math.min(S.layer, nPoints() - 1);
   $('#experiment').value = eid;
   const slider = $('#layer');
@@ -189,6 +195,7 @@ async function openExperiment(eid) {
   renderText();
   map.highlight([]);
   map.reset();
+  tabs.experimentOpened();
   if (detail.meta.status !== 'done') {
     const why = detail.meta.error ? ` (${detail.meta.error})` : '';
     map.setPoints({ coords: [], rows: [], regions: null }, [], null);
@@ -280,12 +287,15 @@ function pointColors(v, keep) {
   const setRgb = (S.detail.sets || []).map((s) => hexRgb(s.color));
   let label = null, maxGen = 1;
   if (by === 'label') label = labelColors();
+  const cluster = by === 'cluster' ? tabs.clusterColors() : null; // view row -> rgb, or null while loading
   if (by === 'position') for (const r of S.detail.runs) maxGen = Math.max(maxGen, r.n_generated);
   const early = hexRgb(css('--s1')), late = hexRgb(css('--s2'));
   keep.forEach((i, k) => {
     let c;
     if (by === 'label') {
       c = label.get(v.rows[i]) ?? grey;
+    } else if (by === 'cluster') {
+      c = cluster?.get(v.rows[i]) ?? grey;
     } else if (by === 'position') {
       const r = S.runById.get(v.runs[i]);
       const g = v.rows[i] - r.first_row - (r.n_rows - r.n_generated);
@@ -339,10 +349,41 @@ function draw() {
       regions[name] = { ...r, color: colorOf.get(name), nearest };
     }
   }
-  map.setPoints({ coords, rows: keep.map((i) => v.rows[i]), regions, center: v.center, scale: v.scale },
-    pointColors(v, keep), S.mode === 'token' ? keep.map((i) => v.runs[i]) : null);
+  const colors = pointColors(v, keep), rows = keep.map((i) => v.rows[i]);
+  map.setPoints({ coords, rows, regions, center: v.center, scale: v.scale },
+    colors, S.mode === 'token' ? keep.map((i) => v.runs[i]) : null);
   S.drawn = keep.length;
-  map.highlight(S.highlighted);
+  const key = S.colorBy === 'cluster' ? `cluster:${S.disc.variant}:${S.disc.k}:${v.layer}` : S.colorBy;
+  const ready = S.colorBy !== 'cluster' || tabs.clusterColors();
+  S.drawnColors = { key: ready ? key : 'loading', rows, rgb: Array.from(colors) };
+  refreshHighlight();
+}
+
+// the map's rings: the cluster marked from the Discovery tab (its runs, in run mode) and the hovered point
+function refreshHighlight() {
+  let marked = S.marked;
+  if (S.mode === 'run' && marked.length) marked = [...new Set(marked.map(runOfTokenRow))];
+  map.highlight(marked.length ? [...marked, ...S.highlighted] : S.highlighted);
+}
+
+function setMarked(rows, what) {
+  S.marked = rows;
+  S.markedWhat = rows.length ? what : '';
+  refreshHighlight();
+  renderReadout();
+}
+
+// the run holding token row `row` (a run's rows are contiguous; S.runStarts is sorted by first row)
+function runOfTokenRow(row) {
+  const a = S.runStarts;
+  let lo = 0, hi = a.length - 1;
+  if (hi < 0 || row < a[0][0]) return null;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (a[mid][0] <= row) lo = mid; else hi = mid - 1;
+  }
+  const r = S.runById.get(a[lo][1]);
+  return row < r.first_row + r.n_rows ? r.run : null;
 }
 
 // ---- readout and separability curve -----------------------------------------------------------------------------
@@ -392,6 +433,14 @@ function renderReadout() {
     sep.appendChild(ul);
   }
   r.appendChild(sep);
+  if (S.markedWhat) {
+    const m = el('div', 'ro-marked');
+    const clear = el('button', 'link', 'clear');
+    clear.type = 'button';
+    clear.addEventListener('click', () => setMarked([], ''));
+    m.append(el('span', 'muted', 'ringed: '), S.markedWhat, ' ', clear);
+    r.appendChild(m);
+  }
 }
 
 async function loadScores() {
@@ -460,8 +509,15 @@ function renderControls() {
   const pos = $('#color-by option[value=position]');
   pos.disabled = S.mode === 'run';
   if (S.mode === 'run' && S.colorBy === 'position') S.colorBy = 'set';
+  const cl = $('#color-by option[value=cluster]'), { variant, k } = S.disc;
+  const have = Boolean(S.detail?.discovery?.some((d) => d.variant === variant && d.k === k));
+  cl.disabled = !have;
+  cl.textContent = have ? `cluster (${variant}, k ${k})` : `cluster (discovery not run: ${variant}, k ${k})`;
+  if (!have && S.colorBy === 'cluster') S.colorBy = 'set';
   $('#color-by').value = S.colorBy;
-  $('#color-note').textContent = S.colorBy === 'position' ? 'blue: first generated token → orange: last' : '';
+  $('#color-note').textContent = S.colorBy === 'position' ? 'blue: first generated token → orange: last'
+    : S.colorBy === 'cluster' ? 'colors: the stable clusters at this layer (as in the Discovery tab); ' +
+      'grey: not in a stable cluster, so not a finding' : '';
 }
 
 function renderSets() {
@@ -572,7 +628,7 @@ function spansOfRows(rows, runMode) {
       if (r) for (let p = firstGen(r); p < r.n_rows; p++) add(x, p);
       continue;
     }
-    const r = S.runById.get(runOfRow(x));
+    const r = S.runById.get(runOfTokenRow(x));
     if (!r) continue;
     const p = x - r.first_row;
     if (p >= firstGen(r) && p < r.n_rows) add(r.run, p);
@@ -590,7 +646,8 @@ function mergeSpans(a, b) {
 }
 
 let labelSpans = [];
-function openLabelDialog(spans) {
+// prefill: {name, color} for a new label (e.g. a cluster's)
+function openLabelDialog(spans, prefill = {}) {
   if (!spans.length) return;
   labelSpans = spans;
   const n = spans.reduce((a, [, s0, s1]) => a + s1 - s0 + 1, 0), runs = new Set(spans.map((x) => x[0])).size;
@@ -605,9 +662,10 @@ function openLabelDialog(spans) {
   });
   sel.value = '';
   $('#ld-new').hidden = false;
-  $('#ld-name').value = '';
+  $('#ld-name').value = prefill.name ?? '';
   const used = new Set(S.labels.map((l) => l.color.toLowerCase()));
-  $('#ld-color').value = LABEL_COLORS.find((c) => !used.has(c)) ?? LABEL_COLORS[S.labels.length % LABEL_COLORS.length];
+  $('#ld-color').value = prefill.color
+    ?? LABEL_COLORS.find((c) => !used.has(c)) ?? LABEL_COLORS[S.labels.length % LABEL_COLORS.length];
   $('#ld-error').textContent = '';
   $('#ld-save').disabled = false;
   $('#label-dialog').showModal();
@@ -655,6 +713,7 @@ async function saveLabels(next, note = $('#label-note')) {
   const names = new Set(saved.map((l) => l.name));
   for (const n of [...S.labelsOff]) if (!names.has(n)) S.labelsOff.delete(n);
   renderLabels();
+  tabs.labelsChanged();
   for (const k of [...views.keys()]) if (k.startsWith(`${eid}:`)) views.delete(k);
   ++viewSeq; // a view in flight was computed with the old labels: it is fetched again
   S.scores = null;
@@ -797,7 +856,7 @@ async function loadText(row = null) {
 
 function hoverRow(row) {
   S.highlighted = row == null ? [] : [row];
-  map.highlight(S.highlighted);
+  refreshHighlight();
 }
 
 // ---- map events -------------------------------------------------------------------------------------------------
@@ -811,7 +870,7 @@ function runOfRow(row) {
 async function onMapHover(row, at) {
   const tip = $('#tip');
   S.highlighted = row == null ? [] : [row];
-  map.highlight(S.highlighted);
+  refreshHighlight();
   for (const v of textViews) v.highlight(S.mode === 'token' && row != null ? [row] : []);
   if (row == null) { tip.hidden = true; return; }
   const run = runOfRow(row), r = S.runById.get(run);
@@ -870,6 +929,7 @@ async function pollOnce() {
     if ($('#exp-dialog').open) renderExpRows();
   }
   form.jobChanged(busy);
+  tabs.jobStatus(s);
   if (!busy && (wasBusy || S.pending)) {
     wasBusy = false;
     await loadExperiments().catch(() => {});
@@ -888,6 +948,12 @@ async function pollOnce() {
 
 const map = createMap($('#map'), { onHover: onMapHover, onClick: onMapClick,
   onLasso: (rows) => openLabelDialog(spansOfRows(rows, S.mode === 'run')) });
+const tabs = createTabs({
+  S, api, el, svg, css, hexRgb, layerName, setName, setColor, promptText, runTokens, runOfTokenRow, spansOfRows,
+  openLabelDialog, selectRun, draw, renderControls, setMarked, pollJob,
+  setLayer: (k) => setLayer(k),
+  showMap: () => map.resize(),
+});
 const form = createForm({
   api,
   context: () => ({ model: S.info?.model, experiments: S.experiments, busy: jobBusy }),
@@ -908,25 +974,31 @@ $('#ld-save').addEventListener('click', saveLabelDialog);
 $('#ld-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveLabelDialog(); } });
 
 let textTimer = 0;
-$('#layer').addEventListener('input', (e) => {
-  const k = Number(e.target.value);
+// the layer shown on the map (and in the Discovery tab's list): from the slider, a divergence cell or a flow band
+function setLayer(k) {
   if (k === S.layer && S.view?.layer === k) return;
   S.layer = k;
+  if (S.marked.length) setMarked([], ''); // the ringed cluster belongs to the layer it was found at
+  $('#layer').value = String(k);
   $('#layer-name').textContent = `${layerName(k)} / ${nPoints() - 1}`;
   drawCurve();
+  tabs.layerChanged();
   if (!S.detail || S.detail.meta.status !== 'done') return;
   loadView();
   clearTimeout(textTimer);
   if ((S.detail.sets || []).length === 2 && S.selected != null) textTimer = setTimeout(() => loadText(), 150);
-});
+}
+$('#layer').addEventListener('input', (e) => setLayer(Number(e.target.value)));
 $('#experiment').addEventListener('change', (e) => openExperiment(e.target.value));
 $('#color-by').addEventListener('change', (e) => { S.colorBy = e.target.value; renderControls(); draw(); });
+
 for (const m of ['token', 'run']) {
   $(`#mode-${m}`).addEventListener('click', () => {
     if (S.mode === m) return;
     S.mode = m;
     S.highlighted = [];
     renderControls();
+    renderReadout();
     drawCurve();
     if (S.detail?.meta.status === 'done') loadView();
   });

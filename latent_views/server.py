@@ -8,6 +8,7 @@ import argparse
 import json
 import math
 import os
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Iterator
@@ -35,6 +36,7 @@ STATIC = Path(__file__).parent / "static"
 COMPUTE_WAIT = 30  # seconds a request waits for the GPU held by another request before answering 409
 DISCOVERY_CACHE = 4  # parsed discovery files kept in memory
 MAX_K = 256
+DISCOVERY_FILE = re.compile(r"^discovery-(token|smooth)-k(\d+)\.json$")
 
 
 COLOR = r"^#[0-9a-fA-F]{6}$"
@@ -366,8 +368,11 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             for r, f, c in zip(ids.tolist(), first.tolist(), n.tolist()):
                 runs.append({"run": r, "set": int(t.set[f]), "prompt": int(t.prompt[f]), "sample": int(t.sample[f]),
                              "n_generated": int(gen[r]), "first_row": f, "n_rows": c, "source": int(source[f])})
+        found = [DISCOVERY_FILE.match(p.name) for p in store.cache_dir(eid).iterdir()]
+        discovery = sorted(({"variant": f[1], "k": int(f[2])} for f in found if f),
+                           key=lambda d: (d["variant"], d["k"]))
         return {"id": eid, "spec": spec.to_dict(), "meta": m, "sets": [asdict(s) for s in sets], "sources": sources,
-                "runs": runs}
+                "runs": runs, "discovery": discovery}
 
     @app.delete("/api/experiments/{eid}")
     def delete(eid: str):

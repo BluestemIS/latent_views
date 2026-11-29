@@ -261,6 +261,16 @@ def test_labels_roundtrip_and_validation(setup):
 def test_discovery_not_run_404(client, eid):
     r = client.get(f"/api/experiments/{eid}/discovery", params={"variant": "token", "k": 8})
     assert r.status_code == 404 and r.json()["detail"] == "not run"
+    assert client.get(f"/api/experiments/{eid}").json()["discovery"] == []
+
+
+def test_detail_lists_discovery_files(setup):
+    """The page learns which discovery results exist from the detail (no 404 probing)."""
+    client, store, eid = setup
+    for name in ("discovery-token-k8.json", "discovery-smooth-k16.json", "discovery-token-k8.json.tmp", "view-x.npz"):
+        (store.cache_dir(eid) / name).write_text("{}")
+    assert client.get(f"/api/experiments/{eid}").json()["discovery"] == [
+        {"variant": "smooth", "k": 16}, {"variant": "token", "k": 8}]
 
 
 def fake_capture(gate=None, fail=False):

@@ -46,21 +46,79 @@
     <h3>Runs</h3>
     <div id="runs"></div>
   </aside>
-  <section class="center" aria-label="Map">
-    <div id="map">
-      <div id="readout" aria-live="polite"></div>
-      <p id="message" hidden></p>
+  <section class="center" aria-label="Views">
+    <div id="tabs" class="tabs" role="tablist" aria-label="Views">
+      <button id="tab-map" type="button" role="tab" aria-selected="true" aria-controls="pane-map">Map</button>
+      <button id="tab-divergence" type="button" role="tab" aria-selected="false" aria-controls="pane-divergence" tabindex="-1"
+        title="Where the two sets' states differ most: by layer and generated position">Divergence</button>
+      <button id="tab-discovery" type="button" role="tab" aria-selected="false" aria-controls="pane-discovery" tabindex="-1"
+        title="Stable clusters of states at each layer, followed through depth">Discovery</button>
     </div>
-    <div class="slider">
-      <label for="layer">Layer</label>
-      <div class="track">
-        <svg id="curve" aria-hidden="true"></svg>
-        <input id="layer" type="range" min="0" max="0" step="1" value="0">
+    <div id="pane-map" class="pane" role="tabpanel" aria-labelledby="tab-map">
+      <div id="map">
+        <div id="readout" aria-live="polite"></div>
+        <p id="message" hidden></p>
       </div>
-      <span id="layer-name" class="small"></span>
+      <div class="slider">
+        <label for="layer">Layer</label>
+        <div class="track">
+          <svg id="curve" aria-hidden="true"></svg>
+          <input id="layer" type="range" min="0" max="0" step="1" value="0">
+        </div>
+        <span id="layer-name" class="small"></span>
+      </div>
+      <p class="muted small curve-key">Behind the slider: held-out separability per layer (grey: control; dotted: chance).
+        <span id="curve-note" class="note"></span></p>
     </div>
-    <p class="muted small curve-key">Behind the slider: held-out separability per layer (grey: control; dotted: chance).
-      <span id="curve-note" class="note"></span></p>
+    <div id="pane-divergence" class="pane panel" role="tabpanel" aria-labelledby="tab-divergence" hidden>
+      <p class="small muted">How far apart the two sets' states are at each layer and generated position: the distance
+        between the set means over the spread within the sets. Hover a cell for its value; click it to open the map at
+        that layer and list each run's token at that position below.</p>
+      <p id="div-note" class="note small" aria-live="polite"></p>
+      <div id="div-wrap"><canvas id="div-canvas"></canvas></div>
+      <div id="div-legend" class="div-legend small" hidden>
+        <span>0</span><span id="div-scale" class="scale" aria-hidden="true"></span><span id="div-max"></span>
+        <span class="muted">Rows: layers (the last layer at the top); columns: generated position. Empty cells: fewer
+          than 2 runs of a set reach that position.</span>
+      </div>
+      <div id="div-tokens"></div>
+    </div>
+    <div id="pane-discovery" class="pane panel" role="tabpanel" aria-labelledby="tab-discovery" hidden>
+      <div id="discovery">
+        <div class="disc-controls">
+          <div class="seg" id="disc-variant" role="group" aria-label="Discovery variant">
+            <button type="button" data-variant="token" aria-pressed="true" title="Each token's own state">token</button>
+            <button type="button" data-variant="smooth" aria-pressed="false"
+              title="Each token's state averaged with the 7 before it in its run: slower, phrase-level patterns">smooth</button>
+          </div>
+          <div class="seg" id="disc-k" role="group" aria-label="Number of clusters">
+            <button type="button" data-k="8" aria-pressed="true">k 8</button>
+            <button type="button" data-k="16" aria-pressed="false">k 16</button>
+            <button type="button" data-k="32" aria-pressed="false">k 32</button>
+          </div>
+          <button id="disc-run" type="button" hidden>Run discovery</button>
+        </div>
+        <p id="disc-status" class="small" aria-live="polite"></p>
+        <div id="disc-body" hidden>
+          <div id="flow-box">
+            <svg id="flow" role="group" aria-label="Stable clusters through depth"></svg>
+            <p class="small muted flow-key">
+              <span class="key"><i class="sw tag-topic"></i>topic: from few prompts</span>
+              <span class="key"><i class="sw tag-mode"></i>mode: across 5 or more prompts</span>
+              <span class="key"><i class="sw tag-mixed"></i>mixed</span><br>
+              Columns are layers; each band is a stable cluster (height: its tokens); ribbons carry the tokens a cluster
+              shares with one in the next layer. Only stable clusters are shown: found again with 5 other seeds and in
+              both halves of the runs. Click a band to read it.</p>
+          </div>
+          <div class="cluster-col">
+            <p id="clusters-head" class="small"></p>
+            <p id="labels-stale" class="muted small" hidden>Label overlap as of the last discovery run; run discovery
+              again to update it.</p>
+            <ul id="clusters" class="plain"></ul>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
   <aside class="right panel" aria-label="Text">
     <h3>Text</h3>
