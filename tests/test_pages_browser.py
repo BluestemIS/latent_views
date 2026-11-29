@@ -350,6 +350,9 @@ def test_form_validation_and_estimate(browser, app):
         prompts.fill("\n".join(lines[:1] + [""] + lines[2:]))
         pg.wait_for_function("document.getElementById('f-errors').textContent.includes('empty prompt')")
         assert pg.is_disabled("#f-start")
+        prompts.fill(good + "\n")  # one trailing newline is not an empty prompt
+        pg.wait_for_function("!document.getElementById('f-start').disabled")
+        assert pg.inner_text("#f-errors") == ""
         prompts.fill(good)
         pg.wait_for_function("!document.getElementById('f-start').disabled")
         assert pg.inner_text("#f-errors") == ""
@@ -453,6 +456,7 @@ def test_interrupted_experiment_deletable(browser, app_with_interrupted):
         pg.wait_for_selector("#exp-dialog[open]")
         row = pg.locator(f"#exp-rows li[data-id='{bad}']")
         assert "interrupted" in row.inner_text() and "dim" in row.get_attribute("class")
+        assert "The server stopped while this was running; its data is partial." in row.inner_text()
         assert "out of memory" in pg.inner_text(f"#exp-rows li[data-id='{failed}']")
         assert "KB" in row.inner_text() or "MB" in row.inner_text()  # its size
         row.locator("button:has-text('Delete')").click()
@@ -465,3 +469,45 @@ def test_interrupted_experiment_deletable(browser, app_with_interrupted):
         pg.wait_for_selector(f"#exp-rows li[data-id='{failed}']", state="detached")
         pg.click("#exp-close")
     check(browser, app, act)
+
+
+def test_delete_done_experiments(browser, synthetic_store, make_experiment):
+    """Done experiments can be deleted too (to free disk), the shown one included: the page then opens another. The
+    experiment a job is running has no Delete."""
+    store, eid, _ = synthetic_store
+    status = {"eid": None, "stage": None, "done": 1, "total": 4, "error": None}
+    jobs = SimpleNamespace(busy=False, status=lambda: dict(status), delete=store.delete)
+    app = server.make_app(stub_rt(), store, jobs)
+    running, _ = make_experiment(store, name="in progress", status="running", seed=9)  # after make_app: stays running
+    status["eid"] = running
+
+    def act(pg, url, w):
+        # ids are "<second>-<slug>" and the page opens the last done one: the slugs order them within a second
+        older, _ = make_experiment(store, name=f"y older {w}", seed=5)
+        shown, _ = make_experiment(store, name=f"z newest {w}", seed=6)
+        pg.goto(url)
+        view_shown(pg)
+        assert pg.evaluate("window.__lv.eid") == shown  # the newest done experiment opens
+        jobs.busy, status["stage"] = True, "capture"  # the job runs `running`
+        pg.wait_for_function("document.getElementById('job').textContent.includes('capture')")
+        pg.click("#exp-manage")
+        pg.wait_for_selector("#exp-dialog[open]")
+        assert pg.locator(f"#exp-rows li[data-id='{running}'] button:has-text('Delete')").count() == 0
+        assert pg.locator(f"#exp-rows li[data-id='{shown}'] button:has-text('Delete')").count() == 1
+        jobs.busy, status["stage"] = False, None  # idle again: the next map can be computed
+        pg.wait_for_function("!document.getElementById('job').textContent")
+        row = pg.locator(f"#exp-rows li[data-id='{shown}']")
+        row.locator("button:has-text('Delete')").click()
+        row.locator("button:has-text('Confirm')").click()
+        pg.wait_for_selector(f"#exp-rows li[data-id='{shown}']", state="detached")
+        pg.wait_for_function("id => window.__lv.eid === id", arg=older)  # the page switched to another
+        view_shown(pg)
+        assert shown not in [e["id"] for e in store.list()]
+        pg.click("#exp-close")
+        pg.click("#exp-manage")
+        row = pg.locator(f"#exp-rows li[data-id='{older}']")
+        row.locator("button:has-text('Delete')").click()
+        row.locator("button:has-text('Confirm')").click()
+        pg.wait_for_function("id => window.__lv.eid && window.__lv.eid !== id", arg=older)
+        assert older not in [e["id"] for e in store.list()]
+    check(browser, app, act, allow=("status of 409",))

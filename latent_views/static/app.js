@@ -77,7 +77,7 @@ async function loadExperiments() {
     const o = el('option', e.status === 'done' ? null : 'dim',
       `${e.name} · ${e.type ?? '?'} · ${fmtBytes(e.bytes)}${e.status === 'done' ? '' : ` · ${e.status}`}`);
     o.value = e.id;
-    if (e.error) o.title = e.error;
+    if (e.error || e.status === 'interrupted') o.title = e.error ?? INTERRUPTED;
     sel.appendChild(o);
   }
   if (!S.experiments.length) {
@@ -92,7 +92,8 @@ async function loadExperiments() {
 
 // ---- the experiment list (status, size, errors; delete for the ones that did not finish) -------------------------
 
-const DELETABLE = new Set(['failed', 'interrupted', 'corrupt']);
+const INTERRUPTED = 'The server stopped while this was running; its data is partial.';
+let jobEid = null; // the experiment the running job works on (it cannot be deleted)
 
 function renderExpRows() {
   const ul = $('#exp-rows');
@@ -105,7 +106,8 @@ function renderExpRows() {
     info.append(el('b', null, e.name), el('div', 'muted small',
       `${e.type ?? '?'} · ${e.status} · ${fmtBytes(e.bytes)} · ${e.n_tokens.toLocaleString('en')} tokens` +
       `${e.created ? ` · ${e.created.replace('T', ' ')}` : ''}`));
-    if (e.error) info.appendChild(el('div', 'note small', e.error));
+    const error = e.error ?? (e.status === 'interrupted' ? INTERRUPTED : null);
+    if (error) info.appendChild(el('div', 'note small', error));
     const acts = el('div', 'exp-acts');
     if (e.status !== 'corrupt' && e.id !== S.eid) {
       const open = el('button', 'secondary mini', 'Open');
@@ -113,7 +115,7 @@ function renderExpRows() {
       open.addEventListener('click', () => { $('#exp-dialog').close(); openExperiment(e.id); });
       acts.appendChild(open);
     }
-    if (DELETABLE.has(e.status)) {
+    if (e.status !== 'running' && e.id !== jobEid) {
       acts.appendChild(confirmButton('Delete', 'Confirm', () => deleteExperiment(e.id)));
     }
     li.append(info, acts);
@@ -147,6 +149,8 @@ async function deleteExperiment(id) {
     await api(`api/experiments/${encodeURIComponent(id)}`, { method: 'DELETE' });
   } catch (e) {
     $('#exp-note').textContent = e.message;
+    renderExpRows(); // its Delete button comes back
+    return;
   }
   for (const k of [...views.keys()]) if (k.startsWith(`${id}:`)) views.delete(k);
   await loadExperiments().catch((e) => { $('#exp-note').textContent = e.message; });
@@ -213,7 +217,7 @@ const views = new Map();
 // One view request at a time: while one is in flight, slider moves only update S (and the layer label, curve
 // marker and readout); when it completes, the loop fetches whatever S asks for then, skipping the layers passed over.
 // openExperiment bumps viewSeq so a load started for another experiment is never drawn.
-let viewSeq = 0, viewFailed = false, viewBusy = false;
+let viewSeq = 0, viewFailed = false, viewBusy = false, retried = false; // retried: the poll's one retry of a failure
 async function loadView() {
   renderReadout();
   if (viewBusy) return;
@@ -245,6 +249,7 @@ async function loadView() {
         showMessage(err.message);
       } else {
         viewFailed = false;
+        retried = false;
         S.view = v;
         showMessage(v.rows.length ? '' : 'This layer has no generated tokens to map.');
         draw();
@@ -523,7 +528,7 @@ function renderLabels() {
         if (!save || !v || v === lab.name) return renderLabels();
         const wasOff = S.labelsOff.delete(lab.name);
         saveLabels(S.labels.map((l) => (l === lab ? { ...l, name: v } : l)))
-          .then((ok) => { if (ok && wasOff) S.labelsOff.add(v); renderLabels(); });
+          .then((ok) => { if (wasOff) S.labelsOff.add(ok ? v : lab.name); renderLabels(); });
       };
       input.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') finish(true);
@@ -531,7 +536,8 @@ function renderLabels() {
       });
       input.addEventListener('blur', () => finish(true));
     });
-    const del = confirmButton('delete', 'confirm', () => saveLabels(S.labels.filter((l) => l !== lab)), 'link');
+    const del = confirmButton('delete', 'confirm',
+      () => saveLabels(S.labels.filter((l) => l !== lab)).then((ok) => { if (!ok) renderLabels(); }), 'link');
     li.append(cb, sw, name, count, rename, del);
     ul.appendChild(li);
   }
@@ -859,6 +865,10 @@ async function pollOnce() {
   }
   const busy = Boolean(s.stage);
   jobBusy = busy;
+  if ((busy ? s.eid : null) !== jobEid) {
+    jobEid = busy ? s.eid : null;
+    if ($('#exp-dialog').open) renderExpRows();
+  }
   form.jobChanged(busy);
   if (!busy && (wasBusy || S.pending)) {
     wasBusy = false;
@@ -867,6 +877,9 @@ async function pollOnce() {
     if (id && row?.status !== 'running') S.pending = null; // (a status read before the job started says idle)
     if (id && row?.status === 'done') return openExperiment(id);
     if (S.eid && (viewFailed || S.detail?.meta.status !== 'done' || !S.scores)) openExperiment(S.eid);
+  } else if (!busy && viewFailed && !retried && S.eid && S.detail?.meta.status === 'done') {
+    retried = true; // once: a 409 can arrive after the poll saw the job end; other failures would just repeat
+    openExperiment(S.eid);
   }
   wasBusy = busy;
 }

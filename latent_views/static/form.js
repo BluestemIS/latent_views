@@ -16,8 +16,13 @@ export function fmtBytes(n) {
 
 // one prompt per line: a line break inside a prompt is written \n, a backslash \\ (as in the package's data files)
 const enc = (p) => String(p).replace(/\\/g, '\\\\').replace(/\n/g, '\\n');
-const dec = (line) => line.replace(/\\(.)/g, (_, c) => (c === 'n' ? '\n' : c));
-const lines = (ta) => (ta.value === '' ? [] : ta.value.replace(/\r/g, '').split('\n').map(dec));
+const dec = (line) => line.replace(/\\([n\\])/g, (_, c) => (c === 'n' ? '\n' : c));
+// one final empty line (a trailing newline) is not a prompt; any other empty line is, and is reported
+const lines = (ta) => {
+  const ls = ta.value.replace(/\r/g, '').split('\n');
+  if (ls[ls.length - 1] === '') ls.pop();
+  return ls.map(dec);
+};
 const expand = (template, item) => template.split('{item}').join(item);
 
 function node(tag, attrs = {}, text = null) {
@@ -50,7 +55,7 @@ function atlasParts(s) {
 // createForm({api(path, opts), context() -> {model, experiments, busy}, onStarted(id)}) -> {open(), jobChanged(busy)}
 export function createForm({ api, context, onStarted }) {
   const dlg = $('#form'), setsBox = $('#f-sets'), start = $('#f-start');
-  let starters = null, timer = 0, seq = 0, lastOk = false;
+  let starters = null, startersError = null, timer = 0, seq = 0, lastOk = false;
 
   function setEditor(s, i, type) {
     const fs = node('fieldset', { class: 'set' });
@@ -154,7 +159,7 @@ export function createForm({ api, context, onStarted }) {
 
   function showErrors(list) {
     const ul = $('#f-errors');
-    ul.replaceChildren(...list.map((t) => node('li', {}, t)));
+    ul.replaceChildren(...[...(startersError ? [startersError] : []), ...list].map((t) => node('li', {}, t)));
   }
 
   function syncStart() {
@@ -205,9 +210,10 @@ export function createForm({ api, context, onStarted }) {
         starters = await api('api/starters');
         const sel = $('#f-starter');
         for (const [k, s] of Object.entries(starters)) sel.appendChild(node('option', { value: k }, `${k}: ${s.name}`));
+        startersError = null;
       } catch (e) {
         starters = null;
-        showErrors([`The starters could not be loaded: ${e.message}`]);
+        startersError = `The starters could not be loaded: ${e.message}`;
       }
     }
     if (!setsBox.children.length) load(blank());
