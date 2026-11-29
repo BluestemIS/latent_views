@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>latent_views</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="static/style.css">
+<script type="importmap">{"imports": {"three": "./static/vendor/three.module.min.js"}}</script>
+<script type="module" src="static/app.js"></script>
+</head>
+<body>
+<header class="bar">
+  <h1>latent_views</h1>
+  <span id="model" class="model"></span>
+  <label class="exp">Experiment <select id="experiment"></select></label>
+  <button id="new-exp" type="button" disabled title="The new-experiment form is not part of this page yet">New experiment</button>
+  <span id="job" class="job" aria-live="polite"></span>
+</header>
+<main class="layout">
+  <aside class="left panel" aria-label="Sets, runs and map settings">
+    <h3>Sets</h3>
+    <ul id="sets" class="plain"></ul>
+    <h3>Color by</h3>
+    <select id="color-by" aria-label="Color by">
+      <option value="set">set</option>
+      <option value="label">label</option>
+      <option value="cluster" disabled>cluster (from discovery)</option>
+      <option value="position">position in generation</option>
+    </select>
+    <p id="color-note" class="muted small"></p>
+    <h3>Points</h3>
+    <div class="seg" role="group" aria-label="Point mode">
+      <button id="mode-token" type="button" aria-pressed="true" title="One point per generated token">token</button>
+      <button id="mode-run" type="button" aria-pressed="false" title="One point per run: the mean of its generated tokens">run</button>
+    </div>
+    <div class="seg" role="group" aria-label="Map dimensions">
+      <button id="dim-2" type="button" aria-pressed="false" title="PC1 × PC2: pan and zoom">2D</button>
+      <button id="dim-3" type="button" aria-pressed="true" title="PC1–3: drag to rotate">3D</button>
+    </div>
+    <h3>Labels</h3>
+    <ul id="labels" class="plain"></ul>
+    <h3>Runs</h3>
+    <div id="runs"></div>
+  </aside>
+  <section class="center" aria-label="Map">
+    <div id="map">
+      <div id="readout" aria-live="polite"></div>
+      <p id="message" hidden></p>
+    </div>
+    <div class="slider">
+      <label for="layer">Layer</label>
+      <div class="track">
+        <svg id="curve" aria-hidden="true"></svg>
+        <input id="layer" type="range" min="0" max="0" step="1" value="0">
+      </div>
+      <span id="layer-name" class="small"></span>
+    </div>
+    <p class="muted small curve-key">Behind the slider: held-out separability per layer (grey: control; dotted: chance).
+      <span id="curve-note" class="note"></span></p>
+  </section>
+  <aside class="right panel" aria-label="Text">
+    <h3>Text</h3>
+    <div id="text"></div>
+  </aside>
+</main>
+<div id="tip" class="tip" hidden></div>
+</body>
+</html>

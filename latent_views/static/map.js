@@ -1,0 +1,282 @@
+// The map: one THREE.Points for every point of a view, one THREE.LineSegments for all run paths (token mode), a
+// highlight layer, and for atlas experiments each set's name at its centroid with faint links to its 3 nearest sets.
+// 3D: perspective camera and orbit controls. 2D: orthographic camera, pan and zoom, no rotation.
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/OrbitControls.js';
+
+const PICK_PX = 6;
+
+function sprite(draw) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  draw(c.getContext('2d'));
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const disc = () => sprite((g) => { g.fillStyle = '#fff'; g.beginPath(); g.arc(32, 32, 30, 0, 2 * Math.PI); g.fill(); });
+const ring = () => sprite((g) => {
+  g.strokeStyle = '#fff'; g.lineWidth = 9; g.beginPath(); g.arc(32, 32, 26, 0, 2 * Math.PI); g.stroke();
+});
+
+function cssColor(el, name) {
+  return getComputedStyle(el).getPropertyValue(name).trim() || '#888';
+}
+
+// createMap(el, {onHover(row, {x, y}), onClick(row), onLasso(rows)}) ->
+//   {setPoints(view, colors, runsOf), setDim(2|3), highlight(rows), resize(), reset()}
+// view: {coords (x y z per point), rows (one per point), regions ({set: {centroid, nearest}} or null),
+//        center ([3]) and scale (normalisation shared by every filtering of one view; computed when absent)}
+// colors: r g b (0..1) per point. runsOf: run id per point (consecutive points of one run are joined), or null.
+export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso = () => {} } = {}) {
+  void onLasso; // lasso selection is added with labels
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setClearColor(0x000000, 0);
+  el.appendChild(renderer.domElement);
+  const overlay = document.createElement('div');
+  overlay.className = 'map-labels';
+  el.appendChild(overlay);
+
+  const scene = new THREE.Scene();
+  const persp = new THREE.PerspectiveCamera(45, 1, 0.01, 100);
+  const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, -100, 100);
+  const orbit = new OrbitControls(persp, renderer.domElement);
+  const flat = new OrbitControls(ortho, renderer.domElement);
+  flat.enableRotate = false;
+  flat.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+  flat.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_PAN };
+  flat.zoomToCursor = true;
+  for (const c of [orbit, flat]) c.addEventListener('change', () => render());
+
+  const pointsGeo = new THREE.BufferGeometry();
+  const pointsMat = new THREE.PointsMaterial({ size: 6, sizeAttenuation: false, vertexColors: true, map: disc(),
+    alphaTest: 0.5 });
+  const points = new THREE.Points(pointsGeo, pointsMat);
+  const linesGeo = new THREE.BufferGeometry();
+  const lines = new THREE.LineSegments(linesGeo,
+    new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.35, depthWrite: false }));
+  const hlGeo = new THREE.BufferGeometry();
+  const hlMat = new THREE.PointsMaterial({ size: 16, sizeAttenuation: false, map: ring(), transparent: true,
+    depthTest: false, color: cssColor(el, '--ink') });
+  const hl = new THREE.Points(hlGeo, hlMat);
+  hl.renderOrder = 2;
+  const linksGeo = new THREE.BufferGeometry();
+  const links = new THREE.LineSegments(linksGeo,
+    new THREE.LineBasicMaterial({ color: cssColor(el, '--muted'), transparent: true, opacity: 0.3, depthWrite: false }));
+  scene.add(lines, points, links, hl);
+
+  let dim = 3, pos = new Float32Array(0), rows = [], index = new Map(), lit = [], centroids = [];
+  let raw = null; // the view as last given, kept to rebuild positions when the dimension changes
+
+  const camera = () => (dim === 3 ? persp : ortho);
+  const controls = () => (dim === 3 ? orbit : flat);
+
+  function reset() {
+    persp.position.set(0, 0, 3.4);
+    persp.up.set(0, 1, 0);
+    persp.lookAt(0, 0, 0);
+    orbit.target.set(0, 0, 0);
+    ortho.position.set(0, 0, 10);
+    ortho.zoom = 1;
+    ortho.updateProjectionMatrix();
+    flat.target.set(0, 0, 0);
+    orbit.update();
+    flat.update();
+    render();
+  }
+
+  function setDim(d) {
+    dim = d === 2 ? 2 : 3;
+    orbit.enabled = dim === 3;
+    flat.enabled = dim === 2;
+    if (raw) build();
+    reset();
+  }
+
+  function normalise(view) {
+    const c = view.coords, n = c.length / 3;
+    let center = view.center, scale = view.scale;
+    if (!center) {
+      center = [0, 0, 0];
+      for (let i = 0; i < n; i++) for (let j = 0; j < 3; j++) center[j] += c[3 * i + j] / n;
+    }
+    if (!scale) {
+      let m = 0;
+      for (let i = 0; i < n; i++) for (let j = 0; j < 3; j++) m = Math.max(m, Math.abs(c[3 * i + j] - center[j]));
+      scale = m > 0 ? 1 / m : 1;
+    }
+    return { center, scale };
+  }
+
+  function build() {
+    const { view, runsOf } = raw;
+    const { center, scale } = normalise(view);
+    const n = view.rows.length;
+    const colors = new Float32Array(3 * n), tmp = new THREE.Color();
+    for (let i = 0; i < n; i++) {  // sRGB in, linear for the renderer
+      tmp.setRGB(raw.colors[3 * i], raw.colors[3 * i + 1], raw.colors[3 * i + 2], THREE.SRGBColorSpace);
+      colors[3 * i] = tmp.r; colors[3 * i + 1] = tmp.g; colors[3 * i + 2] = tmp.b;
+    }
+    pos = new Float32Array(3 * n);
+    for (let i = 0; i < n; i++) {
+      pos[3 * i] = (view.coords[3 * i] - center[0]) * scale;
+      pos[3 * i + 1] = (view.coords[3 * i + 1] - center[1]) * scale;
+      pos[3 * i + 2] = dim === 3 ? (view.coords[3 * i + 2] - center[2]) * scale : 0;
+    }
+    pointsGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    pointsGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    pointsGeo.computeBoundingSphere();
+    pointsMat.size = n > 20000 ? 3 : n > 2000 ? 4 : runsOf ? 6 : 8;
+
+    let segs = 0;
+    if (runsOf) for (let i = 1; i < n; i++) if (runsOf[i] === runsOf[i - 1]) segs++;
+    const lp = new Float32Array(6 * segs), lc = new Float32Array(6 * segs);
+    if (runsOf) {
+      let s = 0;
+      for (let i = 1; i < n; i++) {
+        if (runsOf[i] !== runsOf[i - 1]) continue;
+        lp.set(pos.subarray(3 * (i - 1), 3 * i + 3), 6 * s);
+        lc.set(colors.subarray(3 * (i - 1), 3 * i + 3), 6 * s);
+        s++;
+      }
+    }
+    linesGeo.setAttribute('position', new THREE.BufferAttribute(lp, 3));
+    linesGeo.setAttribute('color', new THREE.BufferAttribute(lc, 3));
+    linesGeo.computeBoundingSphere();
+
+    overlay.replaceChildren();
+    centroids = [];
+    const reg = view.regions || {};
+    const at = {};
+    for (const [name, r] of Object.entries(reg)) {
+      const c = r.centroid;
+      at[name] = new THREE.Vector3((c[0] - center[0]) * scale, (c[1] - center[1]) * scale,
+        dim === 3 ? (c[2] - center[2]) * scale : 0);
+      const div = document.createElement('div');
+      div.className = 'centroid';
+      div.textContent = name;
+      if (r.color) div.style.color = r.color;
+      overlay.appendChild(div);
+      centroids.push({ div, p: at[name] });
+    }
+    const pairs = new Set(), lk = [];
+    for (const [name, r] of Object.entries(reg)) {
+      for (const [other] of r.nearest || []) {
+        const key = [name, other].sort().join('\u0000');
+        if (!at[other] || pairs.has(key)) continue;
+        pairs.add(key);
+        lk.push(...at[name].toArray(), ...at[other].toArray());
+      }
+    }
+    linksGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(lk), 3));
+    linksGeo.computeBoundingSphere();
+
+    rows = view.rows;
+    index = new Map();
+    for (let i = 0; i < n; i++) index.set(rows[i], i);
+    highlight(lit);
+  }
+
+  function setPoints(view, colors, runsOf) {
+    raw = { view, colors, runsOf };
+    build();
+    render();
+  }
+
+  function highlight(rs) {
+    lit = rs || [];
+    const p = [];
+    for (const r of lit) {
+      const i = index.get(r);
+      if (i !== undefined) p.push(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]);
+    }
+    hlGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(p), 3));
+    hlGeo.computeBoundingSphere();
+    render();
+  }
+
+  let pending = false;
+  function render() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(draw);
+  }
+  function draw() {
+    pending = false;
+    hlMat.color.set(cssColor(el, '--ink'));
+    renderer.render(scene, camera());
+    const w = el.clientWidth, h = el.clientHeight, v = new THREE.Vector3();
+    for (const { div, p } of centroids) {
+      v.copy(p).project(camera());
+      const off = v.z > 1 || v.z < -1;
+      div.hidden = off;
+      div.style.transform = `translate(${((v.x + 1) / 2) * w}px, ${((1 - v.y) / 2) * h}px) translate(-50%, -50%)`;
+    }
+  }
+
+  function resize() {
+    const w = Math.max(1, el.clientWidth), h = Math.max(1, el.clientHeight);
+    renderer.setSize(w, h);
+    persp.aspect = w / h;
+    persp.updateProjectionMatrix();
+    const a = w / h, half = 1.25;
+    Object.assign(ortho, { left: -half * Math.max(a, 1), right: half * Math.max(a, 1),
+      top: half / Math.min(a, 1), bottom: -half / Math.min(a, 1) });
+    ortho.updateProjectionMatrix();
+    render();
+  }
+
+  // the index of the point nearest to (x, y) in canvas pixels, within PICK_PX, or -1
+  function pick(x, y) {
+    const cam = camera(), w = el.clientWidth, h = el.clientHeight, v = new THREE.Vector3();
+    cam.updateMatrixWorld();
+    let best = -1, bd = PICK_PX * PICK_PX;
+    for (let i = 0; i < rows.length; i++) {
+      v.set(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]).project(cam);
+      if (v.z > 1 || v.z < -1) continue;
+      const dx = ((v.x + 1) / 2) * w - x, dy = ((1 - v.y) / 2) * h - y, d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+  }
+
+  const canvas = renderer.domElement;
+  let hovered = -1, queued = null, down = null;
+  canvas.addEventListener('pointermove', (e) => {
+    if (e.buttons) return;
+    const first = queued === null;
+    queued = e;
+    if (!first) return;
+    requestAnimationFrame(() => {
+      const ev = queued;
+      queued = null;
+      const r = canvas.getBoundingClientRect();
+      const i = pick(ev.clientX - r.left, ev.clientY - r.top);
+      if (i !== hovered) {
+        hovered = i;
+        onHover(i < 0 ? null : rows[i], { x: ev.clientX, y: ev.clientY });
+      }
+    });
+  });
+  canvas.addEventListener('pointerleave', () => {
+    if (hovered >= 0) { hovered = -1; onHover(null, null); }
+  });
+  canvas.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
+  canvas.addEventListener('pointerup', (e) => {
+    if (!down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+    down = null;
+    const r = canvas.getBoundingClientRect();
+    const i = pick(e.clientX - r.left, e.clientY - r.top);
+    if (i >= 0) onClick(rows[i]);
+  });
+
+  new ResizeObserver(resize).observe(el);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    links.material.color.set(cssColor(el, '--muted'));
+    render();
+  });
+  setDim(3);
+  resize();
+  return { setPoints, setDim, highlight, resize, reset };
+}
