@@ -90,27 +90,29 @@ def validate(spec: ExperimentSpec, count: Callable[[str], int], known_models: li
     names = [s.name for s in spec.sets]
     if any(not n.strip() for n in names):
         errs.append("Every set needs a non-empty name.")
-    if len(set(names)) != len(names):
-        errs.append("Set names must be unique.")
+    dupes = sorted({n for n in names if n.strip() and names.count(n) > 1})
+    if dupes:
+        errs.append("Set names must be unique; duplicated: " + ", ".join(f"'{n}'" for n in dupes) + ".")
     for s in spec.sets:
         label = f"Set '{s.name}'"
         if not s.prompts:
             errs.append(f"{label} needs at least one prompt.")
-        if any(not p.strip() for p in s.prompts):
-            errs.append(f"{label} has an empty prompt.")
-        long = sum(1 for p in s.prompts if p.strip() and count(p) > 512)
+        empty = [i + 1 for i, p in enumerate(s.prompts) if not p.strip()]
+        if empty:
+            errs.append(f"{label} has an empty prompt (prompt number {', '.join(map(str, empty))}).")
+        long = [i + 1 for i, p in enumerate(s.prompts) if p.strip() and count(p) > 512]
         if long:
-            errs.append(f"{label} has {long} prompt(s) longer than 512 tokens.")
+            errs.append(f"{label} has prompts longer than 512 tokens (prompt number {', '.join(map(str, long))}).")
         if s.items is not None and len(s.items) != len(s.prompts):
             errs.append(f"{label} has {len(s.items)} items for {len(s.prompts)} prompts; the counts must match.")
     if spec.type == "behavior" and len(spec.sets) != 2:
         errs.append(f"A behavior experiment compares exactly 2 sets (it has {len(spec.sets)}).")
     if not 1 <= spec.samples <= 16:
-        errs.append("samples must be between 1 and 16.")
+        errs.append(f"samples must be between 1 and 16 (got {spec.samples}).")
     if not 1 <= spec.max_new_tokens <= 512:
-        errs.append("max_new_tokens must be between 1 and 512.")
+        errs.append(f"max_new_tokens must be between 1 and 512 (got {spec.max_new_tokens}).")
     if not 0 <= spec.temperature <= 2:
-        errs.append("temperature must be between 0 and 2.")
+        errs.append(f"temperature must be between 0 and 2 (got {spec.temperature}).")
     if spec.model not in known_models:
         errs.append(f"Unknown model '{spec.model}'.")
     return errs

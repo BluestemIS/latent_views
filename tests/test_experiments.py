@@ -74,6 +74,28 @@ def test_validate_accepts_starters():
         assert validate(spec, lambda p: len(p.split()), MODELS) == []
 
 
+def test_validate_names_offender():
+    spec = starters("unsloth/Qwen3.5-2B")["persona"]
+    spec.sets[1].name = spec.sets[0].name
+    spec.sets[1].prompts[3] = ""; spec.samples = 0
+    errs = " ".join(validate(spec, len, MODELS))
+    assert "'A'" in errs and "prompt number 4" in errs and "(got 0)" in errs
+
+
+def test_data_files():
+    import json
+    from importlib import resources
+    d = resources.files("latent_views") / "data"
+    modes = json.loads((d / "mode_prompts.json").read_text())
+    assert list(modes) == ["factual", "unanswerable", "ambiguous", "should-refuse", "opinion",
+                           "step-by-step", "casual", "creative", "correct-the-user", "multi-part"]
+    assert all(len(v) == 10 and len(set(v)) == 10 for v in modes.values())
+    atlas = json.loads((d / "atlas_groups.json").read_text())
+    assert list(atlas) == ["animals", "countries", "cities", "emotions", "numbers", "foods", "tools",
+                           "programming languages"]
+    assert all(len(v) == 20 and len(set(v)) == 20 for v in atlas.values())
+
+
 def test_palette():
     assert len(PALETTE) == 12 and len(set(PALETTE)) == 12
 
