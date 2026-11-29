@@ -4,7 +4,8 @@ behavior direction, divergence over generated positions, and atlas regions.
 Everything is computed on generated tokens only (prompt rows are left out) and in the full space; the 3-D PCA
 projection is only for display.
 
-Separability is a logistic regression on standardised features (L2 1e-2, L-BFGS, as in llm_tools/probes), held out
+Separability is a logistic regression on standardised features (L2 1e-2, L-BFGS, as in llm_tools/probes) for
+tokens, and a difference-of-means classifier for runs and other small fits (see separability), held out
 by group: whole prompt texts (atlas: whole items) go to test, in every set that has them, so no run, no other sample of
 the same prompt and no twin of the same question in the other set sits on both sides of the split
 (Dataset.holdout_of_row). The classes are often unbalanced (one set against many, a short hand label against the
@@ -27,6 +28,7 @@ from latent_views.store import Store
 
 Mode = Literal["token", "run"]
 TEST_SHARE = 0.3
+MIN_LOGISTIC_ROWS = 200  # with fewer training rows (and always in run mode) separability uses difference of means
 MAX_ROWS = 20_000  # separability subsamples to this many rows (seeded, per class) to stay fast on big experiments
 # The fits run on the GPU when there is one (about 20x faster at 20k x 2048; analysis runs after capture, without the
 # model lock, while the GPU is otherwise idle).
@@ -152,15 +154,31 @@ def _held_groups(pos_g: np.ndarray, neg_g: np.ndarray, rng: np.random.Generator)
 
 
 def _none(reason: str, n: int) -> dict:
-    return {"acc": None, "std": None, "control": None, "n": n, "reason": reason}
+    return {"acc": None, "std": None, "control": None, "n": n, "method": None, "reason": reason}
+
+
+def _diff_means(X: np.ndarray, Y: np.ndarray, TR: np.ndarray) -> np.ndarray:
+    """Predictions [n, m] of difference-of-means classifiers, one per column: problem j takes the means a, b of its
+    training rows (TR[:, j]) with Y[:, j] True and False, and predicts True where x projects onto a - b beyond the
+    midpoint (a + b) / 2."""
+    Xd = np.asarray(X, np.float64)
+    P, N = (Y & TR).astype(np.float64), (~Y & TR).astype(np.float64)
+    a, b = (P.T @ Xd) / P.sum(0)[:, None], (N.T @ Xd) / N.sum(0)[:, None]  # [m, d]
+    diff = a - b
+    return Xd @ diff.T > (((a + b) / 2) * diff).sum(1)
 
 
 def separability(X: np.ndarray, y: np.ndarray, groups: np.ndarray, splits: int = 10, seed: int = 0,
-                 max_rows: int = MAX_ROWS) -> dict:
-    """Held-out balanced accuracy of a logistic regression telling y from ~y, holding out whole groups:
-    {"acc", "std" (over splits), "control" (shuffled training labels), "n" (rows used), "splits"}. When either class
-    spans fewer than 2 groups, or no split leaves both classes in training and test: acc None and a "reason".
-    More than max_rows rows are subsampled (seeded)."""
+                 max_rows: int = MAX_ROWS, method: Literal["auto", "logistic", "diff_means"] = "auto") -> dict:
+    """Held-out balanced accuracy of a linear classifier telling y from ~y, holding out whole groups:
+    {"acc", "std" (over splits), "control" (the same classifier on shuffled training labels), "n" (rows used),
+    "splits", "method"}. When either class spans fewer than 2 groups, or no split leaves both classes in training and
+    test: acc None and a "reason". More than max_rows rows are subsampled (seeded).
+
+    method "logistic": the L2 logistic regression; "diff_means": which side of the midpoint between the two training
+    class means a row projects to. "auto" uses logistic unless some split trains on fewer than MIN_LOGISTIC_ROWS rows:
+    with few rows in thousands of dimensions the logistic regression memorises its training rows and can score
+    exactly chance on a real signal, while the difference of means (one direction, nothing to memorise) keeps it."""
     y = np.asarray(y, bool)
     groups = np.asarray(groups)
     rng = np.random.default_rng(seed)
@@ -189,6 +207,10 @@ def separability(X: np.ndarray, y: np.ndarray, groups: np.ndarray, splits: int =
         tr = np.flatnonzero(~TE[:, j])
         Y[tr, S + j] = y[tr][rng.permutation(len(tr))]
     TR = np.concatenate([~TE, ~TE], 1)
+    if method == "auto":
+        method = "diff_means" if int((~TE).sum(0).min()) < MIN_LOGISTIC_ROWS else "logistic"
+    if method == "diff_means":
+        return _summary(_diff_means(X, Y, TR), y, TE, n, method)
     M = np.where(TR, np.where(Y, 0.5 / (Y & TR).sum(0), 0.5 / (~Y & TR).sum(0)), 0.0)
     Xt = torch.from_numpy(np.ascontiguousarray(X, np.float32)).to(DEVICE)
     trt = torch.from_numpy(~TE).to(DEVICE, torch.float32)
@@ -200,11 +222,16 @@ def separability(X: np.ndarray, y: np.ndarray, groups: np.ndarray, splits: int =
     mu, sd = torch.cat([mu, mu]) + shift, torch.cat([sd, sd])
     A, c = _logistic(Xt, torch.from_numpy(Y.astype(np.float32)).to(DEVICE),
                      torch.from_numpy(M.astype(np.float32)).to(DEVICE), mu, sd)
-    pred = ((Xt @ A + c) > 0).cpu().numpy()
+    return _summary(((Xt @ A + c) > 0).cpu().numpy(), y, TE, n, method)
+
+
+def _summary(pred: np.ndarray, y: np.ndarray, TE: np.ndarray, n: int, method: str) -> dict:
+    """Score dict from predictions [n, 2S] (S true-label columns, then S control columns) on each split's test rows."""
+    S = TE.shape[1]
     accs = [_balanced_acc(pred[TE[:, j], j], y[TE[:, j]]) for j in range(S)]
     ctrls = [_balanced_acc(pred[TE[:, j], S + j], y[TE[:, j]]) for j in range(S)]
     return {"acc": float(np.mean(accs)), "std": float(np.std(accs, ddof=1)) if S > 1 else 0.0,
-            "control": float(np.mean(ctrls)), "n": n, "splits": S}
+            "control": float(np.mean(ctrls)), "n": n, "splits": S, "method": method}
 
 
 def _points(ds: Dataset, X: np.ndarray, mode: Mode) -> dict:
@@ -226,26 +253,34 @@ def _points(ds: Dataset, X: np.ndarray, mode: Mode) -> dict:
     return dict(P=P, rows=ids, sets=t.set[rows[first]], groups=groups[first], labels=labs)
 
 
-def _scores(ds: Dataset, pts: dict) -> dict[str, dict]:
+def _scores(ds: Dataset, pts: dict, mode: Mode) -> dict[str, dict]:
     P, sets, groups = pts["P"], pts["sets"], pts["groups"]
+    method = "diff_means" if mode == "run" else "auto"
     out: dict[str, dict] = {}
     names = [s.name for s in ds.sets]
     if len(names) == 2:
-        s = separability(P, sets == 0, groups)
+        s = separability(P, sets == 0, groups, method=method)
         out[names[0]], out[names[1]] = s, dict(s)
     else:
         for i, name in enumerate(names):
-            out[name] = separability(P, sets == i, groups)
+            out[name] = separability(P, sets == i, groups, method=method)
     for lab, y in zip(ds.labels, pts["labels"]):
         key = lab["name"] if lab["name"] not in names else f"label: {lab['name']}"
-        out[key] = separability(P, y, groups)
+        out[key] = separability(P, y, groups, method=method)
     return out
 
 
 def layer_scores(ds: Dataset, k: int, mode: Mode) -> dict[str, dict]:
     """Separability per set (one-vs-rest; for two sets one score under both names) and per hand label (label vs
-    the other generated tokens), on generated rows only, at readout point k."""
-    return _scores(ds, _points(ds, ds.layer(k), mode))
+    the other generated tokens), on generated rows only, at readout point k, held out by prompt text
+    (Dataset.holdout_of_row). Each score's "method" says which classifier was used.
+
+    token mode: one point per generated token; logistic regression, or difference of means when a split trains on
+    fewer than MIN_LOGISTIC_ROWS rows. run mode: one point per run (the mean of its generated tokens; runs without
+    any are left out), always difference of means (few points in thousands of dimensions). A run counts as carrying
+    a hand label when at least half of its generated tokens are labelled. A label whose name is also a set's name
+    is keyed "label: <name>"."""
+    return _scores(ds, _points(ds, ds.layer(k), mode), mode)
 
 
 def direction(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, float]:
@@ -339,7 +374,7 @@ def layer_view(ds: Dataset, k: int, mode: Mode, prev_components: np.ndarray | No
     if ds.spec.type == "atlas":
         reg = regions(pts["P"], np.array([ds.sets[s].name for s in pts["sets"]], dtype=object), coords)
     return dict(coords=coords.reshape(-1).astype(np.float32), rows=pts["rows"].astype(np.int64), var_ratio=var,
-                components=aligned, scores=_scores(ds, pts), regions=reg)
+                components=aligned, scores=_scores(ds, pts, mode), regions=reg)
 
 
 def _view_path(cache: Path, mode: Mode, k: int) -> Path:

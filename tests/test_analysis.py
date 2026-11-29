@@ -49,7 +49,32 @@ def test_separability_by_layer(synthetic_store):
     assert late["n"] == 96 and late["std"] >= 0
     assert layer_scores(ds, 3, "token")["B"] == late  # two sets: the same score twice
     run = layer_scores(ds, 3, "run")["A"]
-    assert run["n"] == 16 and run["acc"] > 0.95
+    assert run["n"] == 16 and run["acc"] > 0.95 and run["method"] == "diff_means"
+    assert late["method"] == "diff_means"  # 96 tokens: too few training rows for the logistic regression
+
+
+def test_weak_signal_run_mode_high_dim(make_experiment, tmp_path):
+    # 2048 dims, 224 runs, each prompt with its own random mean (norm ~14): a planted offset of 3 is a small share
+    # of the variance, and only 56 runs carry it; run mode (difference of means) still finds it held out
+    from latent_views.store import Store
+    store = Store(tmp_path)
+    sets = {f"s{i}": [f"p{i}-{j}" for j in range(28)] for i in range(4)}
+    eid, _ = make_experiment(store, type="discovery", sets=sets, samples=2, n_points=3, d=2048, n_prompt=2, n_gen=4,
+                             offset=3.0, offset_from=1)
+    ds = Dataset.open(store, eid)
+    s = layer_scores(ds, 2, "run")["s0"]
+    assert s["method"] == "diff_means" and s["acc"] > 0.7 and s["control"] < 0.65, s
+    assert layer_scores(ds, 0, "run")["s0"]["acc"] < 0.65  # before the offset: chance
+
+
+def test_separability_method_choice():
+    X = rng.normal(size=(600, 6)).astype(np.float32); g = np.repeat(np.arange(20), 30); y = g % 2 == 0
+    X[y, 0] += 5
+    big = separability(X, y, g)
+    assert big["method"] == "logistic" and big["acc"] > 0.95
+    assert separability(X[:120], y[:120], g[:120])["method"] == "diff_means"
+    forced = separability(X, y, g, method="diff_means")
+    assert forced["method"] == "diff_means" and forced["acc"] > 0.95 and forced["control"] < 0.7
 
 
 def test_separability_needs_two_groups():
