@@ -17,6 +17,7 @@ from latent_views.store import ExperimentSpec, Store
 
 Stage = Literal["capture", "analysis", "discovery"]
 DEFAULT_KS = (8, 16, 32)
+DISCOVERY_FAILED = "Discovery failed: "
 
 
 class JobBusy(Exception):
@@ -60,6 +61,17 @@ class Jobs:
             spec = self.store.spec(eid)
             self._launch(eid, spec, "discovery", lambda: self._discover(eid, variant, tuple(ks)))
 
+    def delete(self, eid: str) -> None:
+        """Delete an experiment unless the running job uses it (raises JobBusy); the check and the delete are one
+        step, so a job cannot start on it in between."""
+        with self._guard:
+            running, spec = self.running()
+            if eid == running:
+                raise JobBusy(f"Experiment '{eid}' is the running job; wait for it to finish.")
+            if spec is not None and eid in spec.pool:
+                raise JobBusy(f"The running job pools experiment '{eid}'; wait for it to finish.")
+            self.store.delete(eid)
+
     def _check_idle(self) -> None:
         if self.busy:
             raise JobBusy(f"A job is already running (experiment '{self._status['eid']}', "
@@ -97,12 +109,18 @@ class Jobs:
             raise
         self.store.set_status(eid, "done")
         if spec.type == "discovery":
-            try:
-                discover(ds, self.store, eid, DEFAULT_KS, "token", progress=self._stage("discovery"))
-            except Exception as e:  # the map stays usable: keep `done` and record the error
-                self.store.set_status(eid, "done", f"Discovery failed: {e}")
-                raise
+            self._run_discovery(eid, ds, "token", DEFAULT_KS)
 
     def _discover(self, eid: str, variant: Literal["token", "smooth"], ks: tuple[int, ...]) -> None:
-        ds = Dataset.open(self.store, eid)
-        discover(ds, self.store, eid, ks, variant, progress=self._stage("discovery"))
+        self._run_discovery(eid, Dataset.open(self.store, eid), variant, ks)
+
+    def _run_discovery(self, eid: str, ds: Dataset, variant: Literal["token", "smooth"], ks: tuple[int, ...]) -> None:
+        """Discovery on a done experiment. A failure keeps it `done` (the map stays usable) with the error in
+        meta.error; a later success clears that error."""
+        try:
+            discover(ds, self.store, eid, ks, variant, progress=self._stage("discovery"))
+        except Exception as e:
+            self.store.set_status(eid, "done", f"{DISCOVERY_FAILED}{str(e) or type(e).__name__}")
+            raise
+        if (self.store.meta(eid).get("error") or "").startswith(DISCOVERY_FAILED):
+            self.store.set_status(eid, "done")

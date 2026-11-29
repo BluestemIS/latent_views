@@ -80,6 +80,11 @@ def test_view_is_cached_and_sign_aligned(setup):
 def test_view_bad_params(client, eid):
     assert client.get(f"/api/experiments/{eid}/view", params={"layer": 4, "mode": "token"}).status_code == 400
     assert client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "x"}).status_code == 400
+    r = client.get(f"/api/experiments/{eid}/view", params={"mode": "token"})  # layer missing: 400 sentences, not 422
+    assert r.status_code == 400 and all(isinstance(d, str) for d in r.json()["detail"])
+    assert "layer" in r.json()["detail"][0]
+    assert client.get(f"/api/experiments/{eid}/runs/2", params={"layer": 9}).status_code == 400
+    assert client.get(f"/api/experiments/{eid}/runs/2", params={"layer": "x"}).status_code == 400
 
 
 def test_unknown_id_404(client):
@@ -87,6 +92,10 @@ def test_unknown_id_404(client):
                  "/api/experiments/nope/labels"):
         assert client.get(path).status_code == 404
     assert client.delete("/api/experiments/nope").status_code == 404
+    assert client.get("/api/experiments/nope/discovery", params={"variant": "bad"}).status_code == 404
+    assert client.get("/api/experiments/nope/discovery/members",
+                      params={"variant": "bad", "layer": 0}).status_code == 404
+    assert client.post("/api/experiments/nope/discovery", json={"variant": "bad", "ks": [8]}).status_code == 404
 
 
 def test_detail(client, eid):
@@ -148,6 +157,14 @@ def test_create_rejects_malformed(client):
     bad = persona()
     bad["type"] = "other"
     assert client.post("/api/experiments", json=bad).status_code == 400
+    bad = persona()
+    bad["sampels"] = 3  # a misspelt field is an error, not silently ignored
+    r = client.post("/api/experiments", json=bad)
+    assert r.status_code == 400 and any("sampels" in d for d in r.json()["detail"])
+    bad = persona()
+    bad["sets"][0]["color"] = "red"
+    r = client.post("/api/experiments", json=bad)
+    assert r.status_code == 400 and any("sets.0.color" in d for d in r.json()["detail"])
     bad = persona()
     bad["model"] = "Qwen/Qwen3-1.7B"  # a known model, but not the one this server runs
     r = client.post("/api/experiments", json=bad)
@@ -216,12 +233,13 @@ def test_labels_roundtrip_and_validation(setup):
     assert "early" in s["token"][0]
     v = client.get(f"/api/experiments/{eid}/view", params={"layer": 1, "mode": "token"}).json()
     assert "early" in v["scores"]
-    for bad in ([{"name": "x", "color": "#000", "spans": [[999, 0, 1]]}],
-                [{"name": "x", "color": "#000", "spans": [[0, 4, 2]]}],
-                [{"name": "x", "color": "#000", "spans": [[0, 0, 9]]}],
-                [{"name": "", "color": "#000", "spans": []}],
-                [{"name": "x", "color": "#000", "spans": []}, {"name": "x", "color": "#000", "spans": []}],
-                [{"name": "x", "spans": "no"}]):
+    for bad in ([{"name": "x", "color": "#000000", "spans": [[999, 0, 1]]}],
+                [{"name": "x", "color": "#000000", "spans": [[0, 4, 2]]}],
+                [{"name": "x", "color": "#000000", "spans": [[0, 0, 9]]}],
+                [{"name": "", "color": "#000000", "spans": []}],
+                [{"name": "x", "color": "#000000", "spans": []}, {"name": "x", "color": "#000000", "spans": []}],
+                [{"name": "x", "spans": "no"}],
+                [{"name": "x", "color": "red", "spans": []}]):
         r = client.put(f"/api/experiments/{eid}/labels", json=bad)
         assert r.status_code == 400, bad
     assert client.get(f"/api/experiments/{eid}/labels").json() == lab
@@ -323,3 +341,82 @@ def test_discovery_job_and_endpoints(tmp_path, monkeypatch):
                           params={"variant": "smooth", "k": 4}).json()["layers"]) == 4
     assert client.get(f"/api/experiments/{eid}/discovery/members",
                       params={"variant": "smooth", "k": 4, "layer": 9}).status_code == 400
+
+
+def test_detail_of_running_experiment_with_partial_line(tmp_path, make_experiment):
+    store = Store(tmp_path / "d")
+    eid, _ = make_experiment(store)
+    client = TestClient(server.make_app(stub_rt(), store))
+    store.set_status(eid, "running")  # as if a capture were writing it now
+    with open(store.root / eid / "tokens.jsonl", "a") as f:
+        f.write('{"run": 16, "set": 1, "pro')
+    d = client.get(f"/api/experiments/{eid}").json()
+    assert d["meta"]["status"] == "running" and len(d["runs"]) == 16
+
+
+def test_discovery_failure_keeps_done_and_success_clears(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture())
+    real = jobs_mod.discover
+
+    def broken(*a, **kw):
+        raise RuntimeError("k-means diverged")
+    monkeypatch.setattr(jobs_mod, "discover", broken)
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec("discovery", 3)).json()["id"]
+    assert "k-means diverged" in wait_idle(client)["error"]
+    m = client.get(f"/api/experiments/{eid}").json()["meta"]
+    assert m["status"] == "done" and m["error"] == "Discovery failed: k-means diverged"
+    assert client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"}).status_code == 200
+    monkeypatch.setattr(jobs_mod, "discover", real)
+    assert client.post(f"/api/experiments/{eid}/discovery", json={"variant": "token", "ks": [4]}).status_code == 200
+    assert wait_idle(client)["error"] is None
+    m = client.get(f"/api/experiments/{eid}").json()["meta"]
+    assert m["status"] == "done" and m["error"] is None
+
+
+def test_recompute_while_job_runs_is_409_at_once(setup, monkeypatch):
+    client, store, eid = setup
+    gate = threading.Event()
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture(gate))
+    job = client.post("/api/experiments", json=small_spec()).json()["id"]
+    try:
+        t0 = time.time()  # no cached view for eid: it needs the GPU the job holds
+        r = client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"})
+        assert r.status_code == 409 and job in r.json()["detail"] and "capture" in r.json()["detail"]
+        assert time.time() - t0 < 5
+        assert client.get(f"/api/experiments/{eid}/scores").status_code == 409
+    finally:
+        gate.set()
+        wait_idle(client)
+    assert client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"}).status_code == 200
+
+
+def test_stale_compute_not_saved_after_delete_of_another(setup, make_experiment, monkeypatch):
+    # a compute starts, a labels PUT invalidates it, a DELETE of another experiment follows: the stale result
+    # must still not be saved
+    client, store, eid = setup
+    other, _ = make_experiment(store, name="other")
+    started, release = threading.Event(), threading.Event()
+    real = server.layer_view
+
+    def slow(*a, **kw):
+        started.set()
+        release.wait(10)
+        return real(*a, **kw)
+    monkeypatch.setattr(server, "layer_view", slow)
+    out = {}
+    th = threading.Thread(target=lambda: out.update(
+        r=client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"})))
+    th.start()
+    assert started.wait(10)
+    lab = [{"name": "late", "color": "#123456", "spans": [[0, 3, 5]]}]
+    assert client.put(f"/api/experiments/{eid}/labels", json=lab).status_code == 200
+    assert client.delete(f"/api/experiments/{other}").status_code == 200
+    release.set()
+    th.join(10)
+    assert out["r"].status_code == 200
+    assert not list(store.cache_dir(eid).glob("view-*.npz"))  # the stale view was refused
+    monkeypatch.setattr(server, "layer_view", real)
+    v = client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"}).json()
+    assert "late" in v["scores"] and (store.cache_dir(eid) / "view-token-L0.npz").exists()

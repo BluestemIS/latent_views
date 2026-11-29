@@ -219,7 +219,9 @@ class Store:
 
     def tokens(self, eid: str) -> Tokens:
         lines = (self.root / eid / "tokens.jsonl")
-        recs = [json.loads(l) for l in lines.read_text(encoding="utf-8").splitlines()] if lines.exists() else []
+        text = lines.read_text(encoding="utf-8") if lines.exists() else ""
+        # a writer may be mid-line (a running capture): only newline-terminated lines are complete
+        recs = [json.loads(l) for l in text[:text.rfind("\n") + 1].splitlines()]
 
         def col(key, dtype):
             return np.array([r[key] for r in recs], dtype=dtype)

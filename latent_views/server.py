@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from llm_common.runtime import DEFAULT_MODEL, MODELS
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from latent_views.analysis import direction, divergence, layer_view, load_view, save_view
 from latent_views.capture import d_model, n_points
@@ -31,14 +32,18 @@ from latent_views.jobs import JobBusy, Jobs
 from latent_views.store import RESERVE_BYTES, ExperimentSpec, Store, disk_estimate, free_bytes
 
 STATIC = Path(__file__).parent / "static"
-COMPUTE_WAIT = 30  # seconds a request waits for the GPU (held by a running job) before answering 409
+COMPUTE_WAIT = 30  # seconds a request waits for the GPU held by another request before answering 409
 DISCOVERY_CACHE = 4  # parsed discovery files kept in memory
 MAX_K = 256
 
 
+COLOR = r"^#[0-9a-fA-F]{6}$"
+
+
 class SetIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str
-    color: str
+    color: str = Field(pattern=COLOR)
     prompts: list[str]
     items: list[str | None] | None = None
     system: str | None = None
@@ -46,6 +51,7 @@ class SetIn(BaseModel):
 
 
 class SpecIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str
     type: Literal["behavior", "atlas", "discovery"]
     model: str
@@ -59,7 +65,7 @@ class SpecIn(BaseModel):
 
 class LabelIn(BaseModel):
     name: str
-    color: str
+    color: str = Field(pattern=COLOR)
     spans: list[tuple[int, int, int]]
 
 
@@ -71,9 +77,9 @@ class DiscoveryReq(BaseModel):
 LABELS = TypeAdapter(list[LabelIn])
 
 
-def _sentences(e: ValidationError, what: str) -> list[str]:
+def _sentences(errors, what: str) -> list[str]:
     return [f"The {what} field {'.'.join(map(str, x['loc'])) or '(top level)'} is invalid: {x['msg']}."
-            for x in e.errors()]
+            for x in errors]
 
 
 def _gb(n: float) -> str:
@@ -108,6 +114,10 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     rt.encode(text) -> list of token ids (only its length is used), len(rt.layers) and
     rt.model.config.hidden_size (for n_points and d_model); a stub with those is enough for tests."""
     app = FastAPI(title="latent_views")
+
+    @app.exception_handler(RequestValidationError)
+    async def bad_request(_req: Request, e: RequestValidationError):
+        return JSONResponse({"detail": _sentences(e.errors(), "request")}, status_code=400)
     jobs = jobs or Jobs(rt, store)
     store.mark_interrupted()
     P, D = n_points(rt), d_model(rt)
@@ -115,7 +125,8 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     directions: dict[tuple[str, int], tuple[np.ndarray, float]] = {}
     discovery_cache: OrderedDict[tuple[str, str, int], tuple[int, dict, list[dict]]] = OrderedDict()
     gens: dict[str, int] = {}  # bumped when an experiment's cached views go stale; a compute that started before
-    save_lock = threading.Lock()  # a bump does not save its (stale) result
+    # a bump does not save its (stale) result. Entries are never removed (a reset would re-validate old computes).
+    state = threading.RLock()  # guards the four dicts above, and makes check-and-save / invalidate one step each
 
     # ---- helpers ----------------------------------------------------------------------------------------------
 
@@ -140,12 +151,13 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
 
     def dataset(eid: str) -> Dataset:
         require_done(eid)
-        if eid not in datasets:
-            try:
-                datasets[eid] = Dataset.open(store, eid)
-            except DatasetError as e:
-                raise HTTPException(409, str(e))
-        return datasets[eid]
+        with state:
+            ds = datasets.get(eid)
+        if ds is None:
+            ds = fresh(eid)
+            with state:
+                ds = datasets.setdefault(eid, ds)
+        return ds
 
     def fresh(eid: str) -> Dataset:
         try:
@@ -153,28 +165,31 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         except DatasetError as e:
             raise HTTPException(409, str(e))
 
-    def forget(eid: str | None = None) -> None:
-        """Drop in-memory state for eid (None: for every experiment)."""
-        for d in (datasets, gens):
-            for k in [k for k in d if eid is None or k == eid]:
-                del d[k]
-        for d in (directions, discovery_cache):
-            for k in [k for k in d if eid is None or k[0] == eid]:
-                del d[k]
+    def gen_of(eid: str) -> int:
+        with state:
+            return gens.get(eid, 0)
 
     @contextmanager
     def gpu() -> Iterator[None]:
-        """Hold rt.lock for an on-demand computation (it uses the GPU, as a running job does)."""
+        """Hold rt.lock for an on-demand computation (it uses the GPU, as a running job does). While a job runs,
+        answer 409 at once; wait only for another request's computation."""
+        def busy():
+            s = jobs.status()
+            return HTTPException(409, f"A job is running (experiment '{s['eid']}', {s['stage']}) and holds the GPU; "
+                                      f"this needs computing and will be available when the job finishes.")
+        if jobs.busy:
+            raise busy()
         if not rt.lock.acquire(timeout=COMPUTE_WAIT):
-            raise HTTPException(409, "A job is using the GPU; this needs computing and will be available when the "
-                                     "job finishes. Try again then.")
+            if jobs.busy:
+                raise busy()
+            raise HTTPException(409, "Another request is computing on the GPU; try again shortly.")
         try:
             yield
         finally:
             rt.lock.release()
 
     def save_if_current(eid: str, gen: int, save) -> None:
-        with save_lock:
+        with state:
             if gens.get(eid, 0) == gen:
                 save()
 
@@ -202,7 +217,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         except FileNotFoundError:
             pass
         with gpu():
-            gen = gens.get(eid, 0)
+            gen = gen_of(eid)
             ds, prev, out = fresh(eid), None, []
             for k in range(upto + 1):
                 try:
@@ -220,7 +235,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             return json.loads(path.read_text())
         except FileNotFoundError:
             pass
-        gen = gens.get(eid, 0)
+        gen = gen_of(eid)
         doc = {mode: [v["scores"] for v in views(eid, mode, P - 1)] for mode in ("token", "run")}
         save_if_current(eid, gen, lambda: write_atomic(path, json.dumps(doc).encode()))
         return doc
@@ -237,7 +252,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         try:
             spec = ExperimentSpec.from_dict(SpecIn.model_validate(body).model_dump())
         except ValidationError as e:
-            return None, _sentences(e, "experiment"), 0, 0, free
+            return None, _sentences(e.errors(), "experiment"), 0, 0, free
         count = lambda text: len(rt.encode(text))
         errs = validate(spec, count, MODELS)
         if spec.model in MODELS and spec.model != rt.name:
@@ -265,24 +280,27 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
 
     def discovery_doc(eid: str, variant: str, k: int) -> tuple[dict, list[dict]]:
         """(the discovery file without members, per layer {cluster id: member rows}), parsed once per file version."""
+        known(eid)
         if variant not in ("token", "smooth"):
             raise HTTPException(400, f"variant is token or smooth (got '{variant}').")
-        path = store.cache_dir(known(eid)) / f"discovery-{variant}-k{k}.json"
+        path = store.cache_dir(eid) / f"discovery-{variant}-k{k}.json"
         try:
             mtime = path.stat().st_mtime_ns
         except FileNotFoundError:
             raise HTTPException(404, "not run")
         key = (eid, variant, k)
-        hit = discovery_cache.get(key)
+        with state:
+            hit = discovery_cache.get(key)
         if hit is None or hit[0] != mtime:
             doc = json.loads(path.read_text())
             members = [{str(c["id"]): np.asarray(c.pop("members"), np.int64) for c in layer}
                        for layer in doc["layers"]]
             hit = (mtime, doc, members)
+        with state:
             discovery_cache[key] = hit
+            discovery_cache.move_to_end(key)
             while len(discovery_cache) > DISCOVERY_CACHE:
                 discovery_cache.popitem(last=False)
-        discovery_cache.move_to_end(key)
         return hit[1], hit[2]
 
     # ---- endpoints ---------------------------------------------------------------------------------------------
@@ -343,13 +361,14 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     @app.delete("/api/experiments/{eid}")
     def delete(eid: str):
         known(eid)
-        running, spec = jobs.running()
-        if eid == running:
-            raise HTTPException(409, f"Experiment '{eid}' is the running job; wait for it to finish.")
-        if spec is not None and eid in spec.pool:
-            raise HTTPException(409, f"The running job pools experiment '{eid}'; wait for it to finish.")
-        store.delete(eid)
-        forget()  # pooled datasets may have read it
+        try:
+            jobs.delete(eid)
+        except JobBusy as e:
+            raise HTTPException(409, str(e))
+        with state:  # pooled datasets may have read it; gens stay (see above)
+            datasets.clear()
+            directions.clear()
+            discovery_cache.clear()
         return {"deleted": eid}
 
     @app.get("/api/job")
@@ -383,13 +402,18 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             raise HTTPException(404, f"Experiment '{eid}' has no run {run}.")
         out = [{"row": int(r), "pos": int(t.pos[r]), "text": t.text[r], "prob": t.prob[r], "is_prompt": t.is_prompt[r]}
                for r in rows]
-        if layer is not None and len(ds.sets) == 2:
+        if layer is not None:
             check_layer(layer)
-            if (eid, layer) not in directions:
+        if layer is not None and len(ds.sets) == 2:
+            with state:
+                d = directions.get((eid, layer))
+            if d is None:
                 X = np.concatenate([store.layer(sid, layer) for sid in ds.sources])  # float16, no float32 copy
                 gen = ds.generated()
-                directions[(eid, layer)] = direction(X[gen], t.set[gen] == 0)
-            unit, mid = directions[(eid, layer)]
+                d = direction(X[gen], t.set[gen] == 0)
+                with state:
+                    directions[(eid, layer)] = d
+            unit, mid = d
             src = int(t.source[rows[0]])  # a run's rows are contiguous, in one source
             start = int(np.searchsorted(t.source, src))
             X = store.layer(ds.sources[src], layer)[rows[0] - start:rows[-1] - start + 1]
@@ -430,6 +454,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
 
     @app.post("/api/experiments/{eid}/discovery")
     def run_discovery(eid: str, req: DiscoveryReq):
+        known(eid)
         if req.variant not in ("token", "smooth"):
             raise HTTPException(400, f"variant is token or smooth (got '{req.variant}').")
         if not req.ks or any(not 2 <= k <= MAX_K for k in req.ks):
@@ -451,7 +476,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         try:
             labels = LABELS.validate_python(body)
         except ValidationError as e:
-            raise HTTPException(400, _sentences(e, "labels"))
+            raise HTTPException(400, _sentences(e.errors(), "labels"))
         t = ds.tokens
         n_pos = np.zeros(int(t.run.max()) + 1 if len(t) else 0, np.int64)
         np.maximum.at(n_pos, t.run, t.pos + 1)
@@ -471,13 +496,13 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         if errs:
             raise HTTPException(400, errs)
         out = [{"name": lab.name, "color": lab.color, "spans": [list(s) for s in lab.spans]} for lab in labels]
-        with save_lock:  # the cached scores and views embed label scores
+        with state:  # the cached scores and views embed label scores
             store.save_labels(eid, out)
             gens[eid] = gens.get(eid, 0) + 1
             cache = store.cache_dir(eid)
             for p in [cache / "scores.json", *cache.glob("view-*.npz")]:
                 p.unlink(missing_ok=True)
-        datasets.pop(eid, None)
+            datasets.pop(eid, None)
         return out
 
     @app.get("/")
