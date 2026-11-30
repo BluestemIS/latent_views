@@ -79,3 +79,82 @@ def surprising(C, overlap, reliable, top: int = TOP_PAIRS):
             pairs.append({"a": i, "b": j, "cos": float(C[i][j])})
     pairs.sort(key=lambda p: -abs(p["cos"]))
     return pairs[:top]
+
+
+def findings(ds, store, eid: str, layer: int, variant: str, k: int):
+    """The findings of one experiment at one layer: its first set, its hand labels and its stable discovery clusters.
+    Returns (info dicts, member arrays, U [n, d] unit directions, notes)."""
+    import json
+
+    from latent_views.discovery import describe
+    from latent_views.sources import FindingError, finding_size, resolve
+
+    name = ds.spec.name
+    notes: list[str] = []
+    wanted = []  # (kind, name, kwargs, tag)
+    if ds.sets:
+        wanted.append(("set", ds.sets[0].name, {}, None))
+    for lab in ds.labels:
+        wanted.append(("label", lab.get("name"), {}, None))
+    path = store.cache_dir(eid) / f"discovery-{variant}-k{k}.json"
+    if path.exists():
+        layers = json.loads(path.read_text())["layers"]
+        for c in (layers[layer] if layer < len(layers) else []):
+            if c["stable"]:
+                wanted.append(("cluster", None, {"variant": variant, "k": k, "cluster": c["id"]}, c.get("tag")))
+    else:
+        notes.append(f"{name} has no discovery for {variant} k={k}: only its sets and labels are compared.")
+
+    info, members_out, dirs = [], [], []
+    h, gen_mean, runs = None, None, ds.tokens.run
+    for kind, fname, kw, tag in wanted:
+        try:
+            finding, members = resolve(ds, store, eid, kind, layer, name=fname, **kw)
+            u, size = finding_size(ds, store, members, layer)
+        except FindingError as e:
+            label = fname if fname is not None else f"{variant} k{k} cluster {kw['cluster']}"
+            notes.append(f"{kind} '{label}' skipped: {e}")
+            continue
+        if h is None:
+            h = ds.layer(layer)
+            gen_mean = h[np.flatnonzero(ds.generated())].mean(0, dtype=np.float64)
+        P = np.asarray(h @ u.astype(h.dtype), np.float64)
+        desc = describe(members, ds, P[:, None], np.array([P[members].max()]), k_passages=3, ctx=12)
+        info.append({"exp": eid, "kind": kind, "name": finding.name, "variant": finding.variant, "k": finding.k,
+                     "cluster": finding.cluster, "size": size, "n_tokens": int(len(members)),
+                     "runs": int(len(np.unique(runs[members]))),
+                     "reliability": reliability(h, gen_mean, members, runs), "tag": tag,
+                     "top_tokens": desc["top_tokens"], "passages": desc["passages"]})
+        members_out.append(members)
+        dirs.append(u)
+    U = np.array(dirs, np.float64).reshape(len(dirs), ds.d_model)
+    return info, members_out, U, notes
+
+
+def compare(store, a, b, layer: int, variant: str, k: int) -> dict:
+    """Findings of A (and B) at a layer, their cosines, within-experiment overlap and the surprising pairs."""
+    from latent_views.sources import FindingError
+
+    ds_a, ea = a
+    if b is not None and b[0].d_model != ds_a.d_model:
+        raise FindingError("The two experiments have different state sizes, so their directions cannot be compared.")
+    info, members, notes, owner, dirs = [], [], [], [], []
+    for side, (ds, eid) in enumerate([a] + ([b] if b is not None else [])):
+        i, m, U, n = findings(ds, store, eid, layer, variant, k)
+        info += i
+        members += m
+        notes += n
+        owner += [side] * len(i)
+        dirs.append(U)
+    U = np.concatenate(dirs) if dirs else np.zeros((0, ds_a.d_model))
+    C = cosines(U)
+    n = len(info)
+    O = np.full((n, n), np.nan)
+    for side in set(owner):
+        idx = [i for i in range(n) if owner[i] == side]
+        O[np.ix_(idx, idx)] = containment([members[i] for i in idx])
+    reliable = [f["reliability"] is not None and f["reliability"] >= RELIABLE for f in info]
+    pairs = surprising(C, O, reliable)
+    overlap = [[None if np.isnan(x) else float(x) for x in row] for row in O]
+    return {"layer": layer, "findings": info, "order": leaf_order(C), "cos": C.tolist(), "overlap": overlap,
+            "pairs": pairs, "notes": notes}

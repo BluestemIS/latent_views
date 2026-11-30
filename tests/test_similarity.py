@@ -1,8 +1,9 @@
 import numpy as np
 import pytest
 
+from latent_views.dataset import Dataset
 from latent_views.similarity import (
-    containment, cosines, leaf_order, reliability, surprising,
+    compare, containment, cosines, findings, leaf_order, reliability, surprising,
 )
 
 
@@ -49,3 +50,54 @@ def test_surprising_filters_and_ranks():
     assert got[0]["cos"] == pytest.approx(-0.8)
     assert surprising(np.ones((1, 1)), None, [True]) == []
     assert len(surprising(np.zeros((30, 30)) + np.eye(30), None, [True] * 30)) == 15
+
+
+def test_findings_kinds(discovery_store):
+    store, eid = discovery_store
+    ds = Dataset.open(store, eid)
+    store.save_labels(eid, [{"name": "lab", "spans": [[0, 3, 7], [1, 3, 7]]}])
+    ds = Dataset.open(store, eid)
+    info, members, U, notes = findings(ds, store, eid, 3, "token", 8)
+    kinds = [f["kind"] for f in info]
+    assert kinds.count("set") == 1 and info[kinds.index("set")]["name"] == "A"
+    assert "label" in kinds and all(f["kind"] != "cluster" or f["tag"] is not None for f in info)
+    assert U.shape == (len(info), ds.d_model) and np.allclose(np.linalg.norm(U, axis=1), 1)
+    assert all(len(f["passages"]) <= 3 for f in info) and notes == []
+    assert len(members) == len(info)
+
+
+def test_findings_without_discovery_notes(synthetic_store):
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    info, _, _, notes = findings(ds, store, eid, 3, "token", 8)
+    assert {f["kind"] for f in info} == {"set"}
+    assert notes == ["synthetic has no discovery for token k=8: only its sets and labels are compared."]
+
+
+def test_bad_label_is_skipped(synthetic_store):
+    store, eid, _ = synthetic_store
+    store.save_labels(eid, [{"name": "p", "spans": [[0, 0, 2]]}])
+    ds = Dataset.open(store, eid)
+    info, _, _, notes = findings(ds, store, eid, 3, "token", 8)
+    assert all(f["kind"] != "label" for f in info) and any(n.startswith("label 'p' skipped:") for n in notes)
+
+
+def test_compare_planted_cross_experiment(tmp_path, make_experiment):
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    e1, direction = make_experiment(store, name="one", seed=1)
+    e2, _ = make_experiment(store, name="two", seed=2, direction=direction)
+    ds1, ds2 = Dataset.open(store, e1), Dataset.open(store, e2)
+    doc = compare(store, (ds1, e1), (ds2, e2), 3, "token", 8)
+    names = [(f["exp"], f["name"]) for f in doc["findings"]]
+    assert doc["pairs"][0]["cos"] > 0.8
+    assert {names[doc["pairs"][0]["a"]], names[doc["pairs"][0]["b"]]} == {(e1, "A"), (e2, "A")}
+    assert doc["overlap"][0][1] is None and sorted(doc["order"]) == list(range(len(names)))
+
+
+def test_compare_single_experiment(discovery_store):
+    store, eid = discovery_store
+    ds = Dataset.open(store, eid)
+    doc = compare(store, (ds, eid), None, 3, "token", 8)
+    n = len(doc["findings"])
+    assert len(doc["cos"]) == n and all(doc["overlap"][i][i] == 1.0 for i in range(n))
