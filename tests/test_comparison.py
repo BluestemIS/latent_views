@@ -114,3 +114,28 @@ def test_compare_clusters_ranks_new_first_and_strip_counts(tmp_path):
     assert [c["verdict"] for c in out["clusters"]] == ["new", "readable", "has"]
     assert out["clusters"][2]["match"]["jaccard"] == 1.0
     assert out["strip"] == [{"layer": 0, "new": 2, "has": 1}, {"layer": 1, "new": 1, "has": 0}]
+
+
+def test_compare_clusters_cost_and_unscored_ranking(tmp_path, monkeypatch):
+    from latent_views import comparison
+    ds, rows, d = ds_and_rows(tmp_path)
+    gen = np.flatnonzero(ds.generated())
+    hold = ds.holdout_of_row()
+    r_has = gen[np.isin(hold[gen], [0, 1, 2])]
+    r_read = gen[np.isin(hold[gen], [3, 4])]
+    r_new = gen[::2]
+    r_one = gen[hold[gen] == 5]  # one prompt: cannot be held out
+    rep = Planted(ds, r_read, d, at=[0, 1, 2])
+    loads = []
+    orig = rep.layer
+    rep.layer = lambda k: (loads.append(k), orig(k))[1]
+    calls = []
+    real = comparison.separability
+    monkeypatch.setattr(comparison, "separability", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
+    src = {"layers": [[cl(0, r_has), cl(1, r_read), cl(2, r_new), cl(3, r_one)]]}
+    out = compare_clusters(src, {"layers": [[cl(0, r_has)], [], []]}, rep, 0)
+    by = {c["id"]: c for c in out["clusters"]}
+    assert [c["verdict"] for c in out["clusters"]] == ["new", "unscored", "readable", "has"]
+    assert by[0]["readable"] is None
+    assert len(calls) == 3 * rep.n_points  # the has cluster is never scored
+    assert sorted(loads) == list(range(rep.n_points))  # each layer loaded once

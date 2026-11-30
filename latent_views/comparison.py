@@ -22,82 +22,111 @@ def _mask(members, n: int) -> np.ndarray:
     return m
 
 
+class _Index:
+    """Boolean membership of every stable cluster of a discovery document's layers, built once and reused."""
+
+    def __init__(self, layers: list[list[dict]], n: int):
+        self.cands = [(l, c) for l, cs in enumerate(layers) for c in cs if c.get("stable")]
+        self.M = np.zeros((len(self.cands), n), bool)
+        for i, (_, c) in enumerate(self.cands):
+            self.M[i, np.asarray(c["members"], np.int64)] = True
+        self.sizes = self.M.sum(1)
+
+    def best(self, members: np.ndarray) -> dict | None:
+        if not self.cands:
+            return None
+        members = np.unique(np.asarray(members, np.int64))
+        inter = self.M[:, members].sum(1)
+        union = len(members) + self.sizes - inter
+        j = np.where(union > 0, inter / np.maximum(union, 1), 0.0)
+        i = int(np.argmax(j))  # first best: the earliest layer and cluster
+        l, c = self.cands[i]
+        return {"cluster": c["id"], "layer": l, "jaccard": float(j[i]), "tag": c.get("tag"),
+                "top_tokens": c.get("top_tokens")}
+
+
+def _extent(layers: list[list[dict]], *members) -> int:
+    top = [int(np.max(c["members"])) for cs in layers for c in cs if len(c["members"])]
+    top += [int(np.max(m)) for m in members if len(m)]
+    return 1 + max(top, default=0)
+
+
 def best_match(members: np.ndarray, layers: list[list[dict]]) -> dict | None:
     """The stable cluster of any layer with the highest Jaccard overlap of members (token row indices):
     {"cluster", "layer", "jaccard", "tag", "top_tokens"}; None when there is no stable cluster."""
     members = np.asarray(members, np.int64)
-    cands = [(l, c) for l, cs in enumerate(layers) for c in cs if c.get("stable")]
-    if not cands:
-        return None
-    n = 1 + max([int(members.max()) if len(members) else 0]
-                + [int(np.max(c["members"])) for _, c in cands if len(c["members"])])
-    a = _mask(members, n)
-    best = None
-    for l, c in cands:
-        j = overlap(a, _mask(c["members"], n))
-        if best is None or j > best[0]:
-            best = (j, l, c)
-    j, l, c = best
-    return {"cluster": c["id"], "layer": l, "jaccard": float(j), "tag": c.get("tag"),
-            "top_tokens": c.get("top_tokens")}
+    return _Index(layers, _extent(layers, members)).best(members)
+
+
+def _readable_many(ds: Dataset, members_list: list[np.ndarray], layers: Iterable[int] | None) -> list[dict]:
+    """readable() for several member sets, each layer loaded once."""
+    gen = np.flatnonzero(ds.generated())
+    groups = ds.holdout_of_row()[gen]
+    ys = [_mask(m, len(ds.tokens))[gen] for m in members_list]
+    out = [{"layer": None, "acc": None, "control": None, "reason": None} for _ in members_list]
+    for L in (range(ds.n_points) if layers is None else layers):
+        X = ds.layer(L)[gen]
+        for best, y in zip(out, ys):
+            r = separability(X, y, groups, method="diff_means")
+            if r["acc"] is None:
+                best["reason"] = best["reason"] or r.get("reason")
+            elif best["acc"] is None or r["acc"] > best["acc"]:
+                best.update(layer=L, acc=r["acc"], control=r["control"])
+    for best in out:
+        if best["acc"] is not None:
+            best["reason"] = None
+        elif best["reason"] is None:
+            best["reason"] = "no layer could be scored"
+    return out
 
 
 def readable(ds_replay: Dataset, members: np.ndarray, layers: Iterable[int] | None = None) -> dict:
     """The replay layer where `members` are best told apart from the other generated rows, held out by prompt
     (diff_means): {"layer", "acc", "control", "reason"}. acc None with a reason when no layer could be scored."""
-    gen = np.flatnonzero(ds_replay.generated())
-    y = _mask(members, len(ds_replay.tokens))[gen]
-    groups = ds_replay.holdout_of_row()[gen]
-    best = {"layer": None, "acc": None, "control": None, "reason": None}
-    for L in (range(ds_replay.n_points) if layers is None else layers):
-        r = separability(ds_replay.layer(L)[gen], y, groups, method="diff_means")
-        if r["acc"] is None:
-            best["reason"] = best["reason"] or r.get("reason")
-        elif best["acc"] is None or r["acc"] > best["acc"]:
-            best.update(layer=L, acc=r["acc"], control=r["control"])
-    if best["acc"] is not None:
-        best["reason"] = None
-    elif best["reason"] is None:
-        best["reason"] = "no layer could be scored"
-    return best
+    return _readable_many(ds_replay, [members], layers)[0]
 
 
 def verdict(match: dict | None, read: dict) -> str:
-    """"has" (best match >= MATCH), else "readable" (acc >= READABLE), "new" (acc below it), "unscored" (no acc)."""
+    """"has" (best match >= MATCH; `read` may be None), else "readable" (acc >= READABLE), "new" (acc below it), "unscored" (no acc)."""
     if match is not None and match["jaccard"] >= MATCH:
         return "has"
-    if read.get("acc") is None:
+    if read is None or read.get("acc") is None:
         return "unscored"
     return "readable" if read["acc"] >= READABLE else "new"
 
 
 def _rank(c: dict):
-    acc = c["readable"]["acc"]
     if c["verdict"] == "has":
         return (3, c["match"]["jaccard"], 0.0)
+    acc = c["readable"]["acc"]
     return (_ORDER[c["verdict"]], acc if acc is not None else 0.0, -c["size"])
 
 
 def compare_clusters(src_doc: dict, rep_doc: dict, ds_rep: Dataset, layer: int) -> dict:
     """{"clusters": [...], "strip": [...]}: per stable source cluster at `layer` its best match in the replay's
     discovery, its readability in the replay and a verdict, ranked new, unscored, readable, has (lowest accuracy
-    first; has by lowest overlap first); strip: per source layer the stable clusters without ("new") and with
-    ("has") a match >= MATCH, by best match only."""
+    first; has by lowest overlap first). A cluster with match >= MATCH is "has" and its "readable" is None (not
+    computed). The others are scored per replay layer, each layer loaded once. strip: per source layer the stable
+    clusters without ("new") and with ("has") a match >= MATCH, by best match only."""
     rep_layers = rep_doc["layers"]
+    stable = [c for c in src_doc["layers"][layer] if c.get("stable")]
+    n = _extent(rep_layers + src_doc["layers"])
+    n = max(n, len(ds_rep.tokens))
+    index = _Index(rep_layers, n)
+    matches = [index.best(c["members"]) for c in stable]
+    todo = [i for i, m in enumerate(matches) if m is None or m["jaccard"] < MATCH]
+    reads = dict(zip(todo, _readable_many(ds_rep, [np.asarray(stable[i]["members"], np.int64) for i in todo],
+                                          None)))
     clusters = []
-    for c in src_doc["layers"][layer]:
-        if not c.get("stable"):
-            continue
-        members = np.asarray(c["members"], np.int64)
-        match = best_match(members, rep_layers)
-        read = readable(ds_rep, members)
-        clusters.append({"id": c["id"], "size": c.get("size", len(members)), "tag": c.get("tag"),
+    for i, c in enumerate(stable):
+        read = reads.get(i)
+        clusters.append({"id": c["id"], "size": c.get("size", len(c["members"])), "tag": c.get("tag"),
                          "top_tokens": c.get("top_tokens"), "passages": c.get("passages"),
-                         "match": match, "readable": read, "verdict": verdict(match, read)})
+                         "match": matches[i], "readable": read, "verdict": verdict(matches[i], read)})
     clusters.sort(key=_rank)
     strip = []
     for l, cs in enumerate(src_doc["layers"]):
-        has = sum(1 for c in cs if c.get("stable")
-                  and (m := best_match(c["members"], rep_layers)) is not None and m["jaccard"] >= MATCH)
-        strip.append({"layer": l, "new": sum(1 for c in cs if c.get("stable")) - has, "has": has})
+        ms = [index.best(c["members"]) for c in cs if c.get("stable")]
+        has = sum(1 for m in ms if m is not None and m["jaccard"] >= MATCH)
+        strip.append({"layer": l, "new": len(ms) - has, "has": has})
     return {"clusters": clusters, "strip": strip}
