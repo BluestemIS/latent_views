@@ -5,6 +5,10 @@ description = "Record an LLM's residual stream during generation and map it in a
 requires-python = ">=3.13"
 dependencies = ["llm-common", "numpy", "fastapi", "uvicorn", "pydantic"]
 
+[project.optional-dependencies]
+# GPU UMAP for the map (NVIDIA RAPIDS cuML, CUDA 13): uv sync --extra umap
+umap = ["cuml-cu13>=26.2"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -15,6 +19,12 @@ include = ["latent_views/static/**", "latent_views/data/**"]
 
 [tool.uv.sources]
 llm-common = { path = "../llm_tools/common", editable = true }
+cuml-cu13 = { index = "nvidia" }
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true
 
 [dependency-groups]
 dev = [
