@@ -26,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from llm_common.runtime import DEFAULT_MODEL, MODELS
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from latent_views import sources
+from latent_views import similarity, sources
 from latent_views.analysis import direction, divergence, label_scores, layer_view, load_view, save_view
 from latent_views.capture import REPLACEMENT, d_model, n_points, token_texts
 from latent_views.dataset import Dataset, DatasetError
@@ -695,6 +695,67 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         if result is None:
             raise HTTPException(404, "not run")
         return jsonable(result)
+
+    similarity_cache: OrderedDict = OrderedDict()
+    SIMILARITY_CACHE_MAX = 32
+
+    @app.get("/api/experiments/{eid}/similarity")
+    def get_similarity(eid: str, layer: int, variant: str = "token", k: int = 8, other: str | None = None):
+        """The findings of the experiment at a layer (and of `other`, if given) with their direction cosines,
+        within-experiment overlap and the surprising pairs (similarity.compare)."""
+        ds = dataset(eid)
+        if variant not in VARIANTS:
+            raise HTTPException(400, f"variant is token or smooth (got '{variant}').")
+        P = meta(eid)["n_points"]
+        if not 1 <= layer <= P - 1:
+            raise HTTPException(400, f"layer must be between 1 and {P - 1} (got {layer}).")
+        ds_b = None
+        if other is not None:
+            if other == eid:
+                raise HTTPException(400, "Choose a different experiment to compare with.")
+            known(other)
+            if meta(other)["status"] != "done":
+                raise HTTPException(400, f"Experiment '{other}' is {meta(other)['status']}, not done.")
+            spec_a, spec_b = store.spec(eid), store.spec(other)
+            if spec_b.model != spec_a.model:
+                raise HTTPException(400, f"Experiment '{other}' was captured with {spec_b.model}, not {spec_a.model}, "
+                                         "so the two cannot be compared.")
+            if meta(other)["n_points"] != P:
+                raise HTTPException(400, f"Experiment '{other}' has {meta(other)['n_points'] - 1} layers, not "
+                                         f"{P - 1}.")
+            if meta(other)["d_model"] != meta(eid)["d_model"]:
+                raise HTTPException(400, "The two experiments have different state sizes, so their directions "
+                                         "cannot be compared.")
+            if other in spec_a.pool or eid in spec_b.pool:
+                raise HTTPException(400, "One experiment pools the other, so their findings overlap and cannot be "
+                                         "compared.")
+            ds_b = dataset(other)
+        key = (eid, other, layer, variant, k)
+
+        def mtime(path: Path):
+            try:
+                return path.stat().st_mtime_ns
+            except OSError:
+                return None
+
+        sig = tuple(mtime(p) for e in (eid, other) if e is not None
+                    for p in (store.cache_dir(e).parent / "labels.json",
+                              store.cache_dir(e) / f"discovery-{variant}-k{k}.json"))
+        with state:
+            hit = similarity_cache.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        try:
+            doc = jsonable(similarity.compare(store, (ds, eid), (ds_b, other) if ds_b is not None else None,
+                                              layer, variant, k))
+        except sources.FindingError as e:
+            raise HTTPException(400, str(e))
+        with state:
+            similarity_cache[key] = (sig, doc)
+            similarity_cache.move_to_end(key)
+            while len(similarity_cache) > SIMILARITY_CACHE_MAX:
+                similarity_cache.popitem(last=False)
+        return doc
 
     stale_memo: dict = {}
 

@@ -872,3 +872,51 @@ def test_sources_pooled_other_model_409(tmp_path, make_experiment, monkeypatch):
     r = client.post(f"/api/experiments/{eid}/sources", json={"kind": "set", "layer": 2, "name": "A"})
     assert r.status_code == 409 and other in r.json()["detail"]
     assert calls == [] and client.get("/api/job").json()["stage"] is None
+
+
+def test_similarity_endpoint(client, eid):
+    r = client.get(f"/api/experiments/{eid}/similarity", params={"layer": 3, "variant": "token", "k": 8})
+    assert r.status_code == 200 and {"findings", "order", "cos", "overlap", "pairs", "notes"} <= set(r.json())
+    assert client.get(f"/api/experiments/{eid}/similarity", params={"layer": 0}).status_code == 400
+    assert client.get(f"/api/experiments/{eid}/similarity", params={"layer": 4}).status_code == 400
+    assert client.get("/api/experiments/nope/similarity", params={"layer": 1}).status_code == 404
+    assert client.get(f"/api/experiments/{eid}/similarity", params={"layer": 1, "other": "nope"}).status_code == 404
+    assert client.get(f"/api/experiments/{eid}/similarity", params={"layer": 1, "other": eid}).status_code == 400
+
+
+def test_similarity_other_rules(setup, make_experiment):
+    client, store, eid = setup
+    url = f"/api/experiments/{eid}/similarity"
+
+    def other(**kw):
+        o, _ = make_experiment(store, **kw)
+        r = client.get(url, params={"layer": 2, "other": o})
+        return r, o
+
+    r, _ = other(name="m", model="other/model")
+    assert r.status_code == 400 and "model" in r.json()["detail"]
+    r, _ = other(name="np", n_points=5)
+    assert r.status_code == 400 and "layers" in r.json()["detail"]
+    r, _ = other(name="d", d=8)
+    assert r.status_code == 400 and "state size" in r.json()["detail"]
+    r, _ = other(name="run", status="running")
+    assert r.status_code == 400 and "done" in r.json()["detail"]
+    r, _ = other(name="pools", pool=[eid])
+    assert r.status_code == 400 and "pool" in r.json()["detail"]
+    o, _ = make_experiment(store, name="ok", seed=1)
+    assert client.get(url, params={"layer": 2, "other": o}).status_code == 200
+    # A pooling `other`
+    a, _ = make_experiment(store, name="pooler", pool=[o])
+    r = client.get(f"/api/experiments/{a}/similarity", params={"layer": 2, "other": o})
+    assert r.status_code == 400 and "pool" in r.json()["detail"]
+
+
+def test_similarity_cache_follows_labels(client, eid):
+    url = f"/api/experiments/{eid}/similarity"
+    p = {"layer": 3, "variant": "token", "k": 8}
+    first = client.get(url, params=p).json()
+    assert client.get(url, params=p).json() == first
+    lab = [{"name": "early", "color": "#123456", "spans": [[r, 3, 8] for r in range(0, 16, 2)]}]
+    assert client.put(f"/api/experiments/{eid}/labels", json=lab).status_code == 200
+    names = [f["name"] for f in client.get(url, params=p).json()["findings"]]
+    assert "early" in names and "early" not in [f["name"] for f in first["findings"]]
