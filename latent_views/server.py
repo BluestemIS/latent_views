@@ -509,6 +509,29 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
                 d["proj"] = p
         return jsonable({"run": run, "layer": layer, "tokens": out})
 
+    @app.get("/api/experiments/{eid}/tokens-at")
+    def tokens_at(eid: str, pos: int):
+        """Every run's generated token at generated position pos (0 = the first generated token), in one request:
+        {"pos", "runs": [{"run", "row", "text"} or {"run", "ended": number of generated tokens}]}, by run id."""
+        if pos < 0:
+            raise HTTPException(400, f"pos must be 0 or more (got {pos}).")
+        t = dataset(eid).tokens
+        gen = np.flatnonzero(~t.is_prompt)
+        gen = gen[np.lexsort((t.pos[gen], t.run[gen]))]  # generated rows by run, then position
+        runs, first, count = np.unique(t.run[gen], return_index=True, return_counts=True)
+        out = []
+        all_runs = np.unique(t.run)
+        idx = {int(r): i for i, r in enumerate(runs)}
+        for r in all_runs.tolist():
+            i = idx.get(r)
+            n = int(count[i]) if i is not None else 0
+            if pos < n:
+                row = int(gen[first[i] + pos])
+                out.append({"run": r, "row": row, "text": t.text[row]})
+            else:
+                out.append({"run": r, "ended": n})
+        return {"pos": pos, "runs": out}
+
     @app.get("/api/experiments/{eid}/divergence")
     def get_divergence(eid: str):
         ds = dataset(eid)

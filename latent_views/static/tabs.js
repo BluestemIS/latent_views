@@ -10,7 +10,6 @@ const N_COLORS = 8; // --c1..--c8: the first 8 stable clusters of a layer; the r
 // the same slots as fixed hex (light theme), for label colors, which must not depend on the theme
 const LABEL_HEX = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647', '#8c564b'];
 const PASSAGES_SHOWN = 3;
-const FETCH_AT_ONCE = 6;
 const TAGS = {
   'word class': 'single tokens scattered over most prompts: a kind of word (articles, pronouns, punctuation)',
   topic: 'stretches of text from a few prompts of one kind: what those prompts were about',
@@ -248,16 +247,12 @@ export function createTabs(ctx) {
     const box = $('#div-tokens'), seq = ++tokSeq, eid = S.eid;
     const runs = S.detail.runs;
     box.replaceChildren(tokensHead(c), el('p', 'muted small', 'Loading the runs…'));
-    const out = new Array(runs.length);
-    let next = 0;
-    const worker = async () => {
-      while (next < runs.length) {
-        const i = next++;
-        try { out[i] = await ctx.runTokens(runs[i].run, null); } catch (err) { out[i] = { error: err.message }; }
-      }
-    };
-    await Promise.all(Array.from({ length: FETCH_AT_ONCE }, worker));
+    let at, error = null;
+    try {
+      at = await api(`api/experiments/${encodeURIComponent(eid)}/tokens-at?pos=${c.pos}`);
+    } catch (err) { error = err.message; }
     if (seq !== tokSeq || eid !== S.eid) return;
+    const byRun = new Map((at?.runs ?? []).map((x) => [x.run, x]));
     box.replaceChildren(tokensHead(c));
     const sets = [...new Set(runs.map((r) => r.set))].sort((a, b) => a - b);
     for (const si of sets) {
@@ -266,20 +261,19 @@ export function createTabs(ctx) {
       sw.style.background = setColor(si);
       h.append(sw, el('span', null, setName(si)));
       const ul = el('ul', 'plain');
-      runs.forEach((r, i) => {
+      runs.forEach((r) => {
         if (r.set !== si) return;
         const li = el('li');
         li.append(el('span', 'muted small', `${promptText(r)} · sample ${sampleNo(r)} `));
-        const d = out[i];
-        const gen = d?.tokens?.filter((t) => !t.is_prompt);
-        if (!gen) li.append(el('span', 'note small', d?.error ?? 'not loaded'));
-        else if (c.pos < gen.length) {
-          const t = el('button', 'chip', vis(gen[c.pos].text));
+        const d = byRun.get(r.run);
+        if (!d) li.append(el('span', 'note small', error ?? 'not loaded'));
+        else if (d.ended == null) {
+          const t = el('button', 'chip', vis(d.text));
           t.type = 'button';
           t.title = 'Read this run in the text pane';
-          t.addEventListener('click', () => ctx.selectRun(r.run, gen[c.pos].row));
+          t.addEventListener('click', () => ctx.selectRun(r.run, d.row));
           li.append(t);
-        } else li.append(el('span', 'muted small', `(ended after ${gen.length} tokens)`));
+        } else li.append(el('span', 'muted small', `(ended after ${d.ended} tokens)`));
         ul.appendChild(li);
       });
       box.append(h, ul);

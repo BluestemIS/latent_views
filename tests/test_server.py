@@ -126,6 +126,22 @@ def test_detail(client, eid):
     assert (r["first_row"], r["n_rows"]) == (27, 9) and [s["name"] for s in d["sets"]] == ["A", "B"]
 
 
+def test_tokens_at_position(tmp_path, make_experiment):
+    from latent_views.store import Store
+    store = Store(tmp_path / "d")
+    eid, _ = make_experiment(store, gen_lens={1: 2, 2: 0})  # run 1 stops after 2 tokens, run 2 generates none
+    client = TestClient(server.make_app(stub_rt(), store))
+    d = client.get(f"/api/experiments/{eid}/tokens-at", params={"pos": 3}).json()
+    by_run = {r["run"]: r for r in d["runs"]}
+    assert d["pos"] == 3 and len(by_run) == 16
+    assert by_run[1] == {"run": 1, "ended": 2} and by_run[2] == {"run": 2, "ended": 0}
+    detail = client.get(f"/api/experiments/{eid}/runs/0").json()["tokens"]
+    fourth = [x for x in detail if not x["is_prompt"]][3]
+    assert by_run[0] == {"run": 0, "row": fourth["row"], "text": fourth["text"]}
+    assert client.get(f"/api/experiments/{eid}/tokens-at", params={"pos": -1}).status_code == 400
+    assert client.get("/api/experiments/nope/tokens-at", params={"pos": 0}).status_code == 404
+
+
 def test_run_tokens_have_projection(client, eid):
     r = client.get(f"/api/experiments/{eid}/runs/2", params={"layer": 3}).json()
     toks = r["tokens"]

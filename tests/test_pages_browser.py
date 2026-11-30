@@ -145,6 +145,36 @@ def test_map_page(browser, app):
     check(browser, app, act)
 
 
+def test_readout_folds_with_many_scores(browser, make_experiment, tmp_path):
+    """With more than 4 scores the readout starts folded (the best score and a count); the toggle opens it, and the
+    choice survives a reload."""
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    sets = {n: [f"{n} {i}" for i in range(4)] for n in ("animals", "cities", "foods", "tools", "numbers")}
+    atlas, _ = make_experiment(store, name="atlas", type="atlas", samples=1, sets=sets)
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.evaluate("localStorage.removeItem('lv-readout')")
+        pg.reload()
+        pg.select_option("#experiment", atlas)
+        view_shown(pg)
+        readout_has(pg, "+ 4 more")
+        assert pg.locator("#readout ul li").count() == 2 and "best, " in pg.inner_text("#readout")
+        assert "%" in pg.inner_text("#readout .ro-head")  # variance explained stays visible
+        pg.click("#readout .ro-toggle")
+        pg.wait_for_function("document.querySelectorAll('#readout ul li').length === 5")
+        assert pg.get_attribute("#readout .ro-toggle", "aria-expanded") == "true"
+        pg.reload()
+        pg.select_option("#experiment", atlas)
+        view_shown(pg)
+        pg.wait_for_function("document.querySelectorAll('#readout ul li').length === 5")  # remembered
+        pg.click("#readout .ro-toggle")
+        readout_has(pg, "+ 4 more")
+    check(browser, app, act)
+
+
 def test_atlas_map_and_errors(browser, make_experiment, tmp_path):
     from latent_views.store import Store
     store = Store(tmp_path / "data")
@@ -576,6 +606,8 @@ def test_divergence_tab(browser, app):
         assert (layer, pos) == (3, 4)
         value = pg.evaluate("window.__lv.divergence[3][4]")
         assert f"{value:.2f}" in tip
+        asked = []
+        pg.on("request", lambda r: asked.append(r.url) if "/runs/" in r.url or "/tokens-at" in r.url else None)
         pg.mouse.click(x, y)  # the tab stays; the map's layer follows; the tokens at that position are listed
         pg.wait_for_function("window.__lv.layer === 3")
         assert pg.evaluate("window.__lv.tab") == "divergence" and pg.is_visible("#div-canvas")
@@ -583,6 +615,7 @@ def test_divergence_tab(browser, app):
         text = pg.inner_text("#div-tokens")
         assert "pos 4" in text and "t7" in text  # generated position 4 is token 7 of a run (3 prompt tokens)
         assert pg.locator("#div-tokens h4").count() == 2  # one group per set
+        assert len(asked) == 1 and "tokens-at?pos=4" in asked[0]  # one request, not one per run
         pg.click("#div-open-map")
         tab_active(pg, "map")
         view_shown(pg)
