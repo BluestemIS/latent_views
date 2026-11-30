@@ -209,6 +209,7 @@ async function openExperiment(eid) {
   slider.value = String(S.layer);
   $('#layer-name').textContent = `${layerName(S.layer)} / ${nPoints() - 1}`;
   renderControls();
+  renderReplay();
   renderSets();
   renderRuns();
   renderText();
@@ -986,6 +987,37 @@ function onMapClick(row) {
   selectRun(run, S.mode === 'token' ? row : null);
 }
 
+// ---- replay -----------------------------------------------------------------------------------------------------
+
+// "Replay through {model}": offered on a done experiment captured by another model (not itself a replay, no pools).
+// The server checks the rest and answers with sentences when it cannot.
+let replayFor = null;
+function renderReplay() {
+  const d = S.detail, btn = $('#replay');
+  if (replayFor !== S.eid) { replayFor = S.eid; $('#replay-note').textContent = ''; }
+  const ok = d && d.meta.status === 'done' && S.info && d.spec.model !== S.info.model && !d.spec.replay_of
+    && !(d.spec.pool || []).length;
+  btn.hidden = !ok;
+  if (!ok) return;
+  btn.textContent = `Replay through ${S.info.model}`;
+  btn.disabled = jobBusy;
+}
+$('#replay').addEventListener('click', async () => {
+  const btn = $('#replay'), note = $('#replay-note');
+  note.textContent = '';
+  btn.disabled = true;
+  try {
+    const { id } = await api(`api/experiments/${encodeURIComponent(S.eid)}/replay`, { method: 'POST' });
+    S.pending = id;
+    loadExperiments().catch(() => {});
+    pollJob();
+  } catch (e) {
+    note.textContent = e.message;
+  } finally {
+    renderReplay();
+  }
+});
+
 // ---- job progress -----------------------------------------------------------------------------------------------
 
 let wasBusy = false, jobBusy = false, polling = false;
@@ -1012,6 +1044,7 @@ async function pollOnce() {
   }
   const busy = Boolean(s.stage);
   jobBusy = busy;
+  renderReplay();
   if ((busy ? s.eid : null) !== jobEid) {
     jobEid = busy ? s.eid : null;
     if ($('#exp-dialog').open) renderExpRows();

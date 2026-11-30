@@ -1224,3 +1224,43 @@ def test_similarity_tab_closes_for_experiment_not_done(browser, app_with_interru
         assert pg.is_hidden("#tab-similarity") and pg.is_hidden("#pane-similarity")
         pg.wait_for_timeout(300)
     check(browser, app, act)
+
+
+def test_replay_button(browser, synthetic_store, make_experiment):
+    store, eid, _ = synthetic_store
+    doc = store._read(eid)
+    doc["spec"]["model"] = "other/model"
+    store._write(eid, doc)
+    mine, _ = make_experiment(store, name="mine", seed=3)  # this server's model: nothing to replay
+
+    class Tok:
+        apply_chat_template = staticmethod(stub_template)
+
+        def __len__(self):
+            return 1000
+
+        def decode(self, ids):
+            return "".join(f"t{i - 100}" for i in ids)
+    rt = stub_rt()
+    rt.tok = Tok()
+
+    class ReplayJobs(FakeJobs):
+        def start_replay(self, source):
+            return self.start(SimpleNamespace(name=f"replay: {source}"))
+    app = server.make_app(rt, store, ReplayJobs(store, make_experiment))
+
+    def act(pg, url, w):
+        pg.goto(url)
+        view_shown(pg)
+        pg.select_option("#experiment", mine)
+        pg.wait_for_function(f"window.__lv.eid === '{mine}'")
+        assert pg.is_hidden("#replay")
+        pg.select_option("#experiment", eid)
+        pg.wait_for_function(f"window.__lv.eid === '{eid}'")
+        pg.wait_for_selector("#replay", state="visible")
+        assert pg.inner_text("#replay") == f"Replay through {MODEL}"
+        pg.click("#replay")
+        pg.wait_for_function("document.getElementById('job').textContent.includes('capture')")
+        pg.wait_for_function("window.__lv.detail && window.__lv.detail.spec.name.startsWith('replay: ')",
+                             timeout=10000)
+    check(browser, app, act)

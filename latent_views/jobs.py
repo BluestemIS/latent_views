@@ -18,6 +18,7 @@ from latent_views.analysis import analyse
 from latent_views.capture import capture_experiment, d_model, n_points
 from latent_views.dataset import Dataset
 from latent_views.discovery import discover
+from latent_views.replay import replay_experiment, replay_spec
 from latent_views.store import ExperimentSpec, Store
 
 Stage = Literal["capture", "analysis", "discovery", "sources"]
@@ -61,6 +62,16 @@ class Jobs:
             self._check_idle()
             eid = self.store.create(spec, n_points(self.rt), d_model(self.rt))
             self._launch(eid, spec, "capture", lambda: self._full(eid, spec))
+        return eid
+
+    def start_replay(self, source: str) -> str:
+        """Create a replay of `source` (this server's model reading its tokens), then capture, analyse, and run
+        discovery like `start` does for a discovery experiment. The caller has checked check_replay."""
+        with self._guard:
+            self._check_idle()
+            spec = replay_spec(self.rt, self.store, source)
+            eid = self.store.create(spec, n_points(self.rt), d_model(self.rt))
+            self._launch(eid, spec, "capture", lambda: self._full(eid, spec, source))
         return eid
 
     def start_discovery(self, eid: str, variant: Literal["token", "smooth"], ks: tuple[int, ...]) -> None:
@@ -132,16 +143,19 @@ class Jobs:
             self._status.update(done=done, total=total)
         return progress
 
-    def _full(self, eid: str, spec: ExperimentSpec) -> None:
+    def _full(self, eid: str, spec: ExperimentSpec, replay_of: str | None = None) -> None:
         try:
-            capture_experiment(self.rt, self.store, eid, self._stage("capture"))
+            if replay_of is None:
+                capture_experiment(self.rt, self.store, eid, self._stage("capture"))
+            else:
+                replay_experiment(self.rt, self.store, replay_of, eid, self._stage("capture"))
             ds = Dataset.open(self.store, eid, require_done=False)
             analyse(ds, self.store, eid, self._stage("analysis"))
         except Exception as e:
             self.store.set_status(eid, "failed", str(e) or type(e).__name__)
             raise
         self.store.set_status(eid, "done")
-        if spec.type == "discovery":
+        if spec.type == "discovery" or replay_of is not None:
             self._run_discovery(eid, ds, "token", DEFAULT_KS)
 
     def _discover(self, eid: str, variant: Literal["token", "smooth"], ks: tuple[int, ...]) -> None:

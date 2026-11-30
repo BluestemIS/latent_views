@@ -16,6 +16,8 @@
   <label class="exp">Experiment <select id="experiment"></select></label>
   <button id="exp-manage" type="button" class="secondary" title="Every experiment with its status and size; delete failed or interrupted ones">All experiments</button>
   <button id="new-exp" type="button">New experiment</button>
+  <button id="replay" type="button" class="secondary" hidden title="Run this experiment's exact tokens through this server's model, to compare the two models"></button>
+  <span id="replay-note" class="small error" role="alert"></span>
   <span id="job" class="job" aria-live="polite"><span id="job-text"></span><progress id="job-bar" hidden></progress></span>
 </header>
 <main class="layout">

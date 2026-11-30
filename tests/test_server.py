@@ -961,3 +961,117 @@ def test_delete_refuses_live_foreign_owner(setup, make_experiment):
         proc.terminate()
         proc.wait()
     assert client.delete(f"/api/experiments/{other}").status_code == 200
+
+
+# ---- replay ----------------------------------------------------------------------------------------------------
+
+def replay_rt():
+    """stub_rt plus what check_replay reads: a vocabulary and a decoder matching the synthetic tokens' texts."""
+    rt = stub_rt()
+    class Tok:
+        apply_chat_template = staticmethod(stub_template)
+
+        def __len__(self):
+            return 1000
+
+        def decode(self, ids):
+            return "".join(f"t{i - 100}" for i in ids)
+    rt.tok = Tok()
+    return rt
+
+
+def from_other_model(store, eid):
+    doc = store._read(eid)
+    doc["spec"]["model"] = "other/model"
+    store._write(eid, doc)
+
+
+def fake_replay(gate=None, fail=False):
+    """A stand-in for replay_experiment: the source's rows, row for row, with random float16 states."""
+    def replay_experiment(rt, store, source, eid, progress, batch_size=8):
+        if gate is not None:
+            gate.wait(10)
+        if fail:
+            raise RuntimeError("the other model fell over")
+        t, rng = store.tokens(source), np.random.default_rng(1)
+        runs = sorted(set(t.run.tolist()))
+        w = store.writer(eid)
+        for n, run in enumerate(runs, 1):
+            idx = np.flatnonzero(t.run == run)
+            idx = idx[np.argsort(t.pos[idx])]
+            rows = [TokenRow(run, int(t.set[i]), int(t.prompt[i]), int(t.sample[i]), int(t.pos[i]),
+                             bool(t.is_prompt[i]), int(t.token_id[i]), t.text[i], float("nan")) for i in idx]
+            w.append(rows, rng.normal(size=(4, len(idx), 16)).astype(np.float16))
+            progress(n, len(runs))
+        w.close()
+    return replay_experiment
+
+
+@pytest.fixture
+def rsetup(synthetic_store):
+    store, eid, _ = synthetic_store
+    from_other_model(store, eid)
+    return TestClient(server.make_app(replay_rt(), store)), store, eid
+
+
+def test_replay_endpoint_refusals(setup, monkeypatch):
+    _, store, eid = setup
+    client = TestClient(server.make_app(replay_rt(), store))
+    r = client.post(f"/api/experiments/{eid}/replay")  # captured by this server's own model
+    assert r.status_code == 400 and isinstance(r.json()["detail"], list) and "own model" in r.json()["detail"][0]
+    assert client.post("/api/experiments/nope/replay").status_code == 404
+    assert client.get("/api/experiments/nope/replays").status_code == 404
+    assert client.get(f"/api/experiments/{eid}/replays").json() == []
+    from_other_model(store, eid)
+    gate = threading.Event()
+    monkeypatch.setattr(jobs_mod, "replay_experiment", fake_replay(gate))
+    assert client.post(f"/api/experiments/{eid}/replay").status_code == 200
+    r = client.post(f"/api/experiments/{eid}/replay")
+    assert r.status_code == 409
+    gate.set()
+    wait_idle(client)
+
+
+def test_replay_job_runs_end_to_end(rsetup, monkeypatch):
+    client, store, eid = rsetup
+    monkeypatch.setattr(jobs_mod, "replay_experiment", fake_replay())
+    new = client.post(f"/api/experiments/{eid}/replay").json()["id"]
+    assert new != eid
+    s = wait_idle(client)
+    assert s["error"] is None and s["eid"] == new
+    d = client.get(f"/api/experiments/{new}").json()
+    assert d["meta"]["status"] == "done" and d["spec"]["replay_of"] == eid and d["spec"]["model"] == MODEL
+    assert len(d["runs"]) == 16 and d["meta"]["n_tokens"] == store.meta(eid)["n_tokens"]
+    assert (store.cache_dir(new) / "scores.json").exists()
+    assert {(x["variant"], x["k"]) for x in d["discovery"]} == {("token", 8), ("token", 16), ("token", 32)}
+    got = client.get(f"/api/experiments/{eid}/replays").json()
+    assert got == [{"id": new, "model": MODEL, "status": "done", "n_tokens": d["meta"]["n_tokens"]}]
+    assert client.post(f"/api/experiments/{new}/replay").status_code == 400  # a replay is not replayed
+
+
+def test_replay_failure_marks_failed(rsetup, monkeypatch):
+    client, store, eid = rsetup
+    monkeypatch.setattr(jobs_mod, "replay_experiment", fake_replay(fail=True))
+    new = client.post(f"/api/experiments/{eid}/replay").json()["id"]
+    s = wait_idle(client)
+    assert "fell over" in s["error"]
+    m = store.meta(new)
+    assert m["status"] == "failed" and "fell over" in m["error"]
+    assert client.get(f"/api/experiments/{eid}/replays").json()[0]["status"] == "failed"
+    assert client.delete(f"/api/experiments/{new}").status_code == 200
+
+
+def test_replay_interrupted_is_deletable(rsetup):
+    import subprocess
+    import sys
+    client, store, eid = rsetup
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    rep = store.create(server.ExperimentSpec.from_dict({**store.spec(eid).to_dict(), "model": MODEL,
+                                                        "replay_of": eid}), 4, 16)
+    doc = store._read(rep)
+    doc["meta"]["owner"]["pid"] = p.pid
+    store._write(rep, doc)
+    client = TestClient(server.make_app(replay_rt(), store))  # starting marks runs of dead processes interrupted
+    assert store.meta(rep)["status"] == "interrupted"
+    assert client.delete(f"/api/experiments/{rep}").status_code == 200

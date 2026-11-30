@@ -211,6 +211,28 @@ the model: everything comes from the stored states.
 Similar directions mean the residual stream moves the same way for both findings at this layer; it does not mean the
 same components produce them.
 
+## Comparing models
+
+An experiment captured by one model can be replayed through another: the second model reads exactly the tokens the
+first one produced (prompt and generated, one forward pass per run), and its residual stream at every readout point is
+stored like a capture's. The replay is a new experiment of its own (named `replay: ...`, with `replay_of` pointing at
+the source), analysed and given discovery like any other, so every tab works on it. Its token probabilities are
+empty: the replaying model did not choose those tokens.
+
+1. Run a second server for the other model on its own port, in the same data directory so both see the same
+   experiments, for example (the 2B server keeps running on 8810):
+
+       uv run python -m latent_views.server --model Qwen/Qwen3.5-4B --port 8811 --data-dir ./data
+
+2. Open it, pick an experiment captured by another model, and click **Replay through Qwen/Qwen3.5-4B** in the header.
+   The button shows only for a done experiment that this server's model did not capture, that is not itself a replay,
+   and that pools nothing. When the replay cannot run (the tokenizer decodes the tokens differently, or the disk
+   estimate does not fit) the server answers with the reasons and the page shows them next to the button.
+   `GET /api/experiments/{id}/replays` lists the replays of an experiment.
+
+Two servers must not run jobs on the same GPU at once; a replay holds the model like a capture does, and a delete of
+an experiment that another server is still writing is refused until it finishes.
+
 ## First results (unsloth/Qwen3.5-2B)
 
 Run on 2026-11-29 through the HTTP API, on an otherwise idle RTX 5070 Ti.

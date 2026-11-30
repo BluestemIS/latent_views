@@ -33,6 +33,7 @@ from latent_views.dataset import Dataset, DatasetError
 from latent_views.discovery import retag
 from latent_views.experiments import estimate_tokens, format_prompt, starters, validate
 from latent_views.jobs import JobBusy, Jobs, Pooled
+from latent_views.replay import check_replay
 from latent_views.store import RESERVE_BYTES, ExperimentSpec, Store, disk_estimate, free_bytes
 
 STATIC = Path(__file__).parent / "static"
@@ -431,6 +432,28 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             return {"id": jobs.start(spec)}
         except JobBusy as e:
             raise HTTPException(409, str(e))
+
+    @app.post("/api/experiments/{eid}/replay")
+    def replay(eid: str):
+        known(eid)
+        meta(eid)
+        try:
+            errs = check_replay(rt, store, eid)
+        except (ValueError, KeyError, TypeError, OSError) as e:
+            raise HTTPException(409, f"Experiment '{eid}' is unreadable ({e}).")
+        if errs:
+            raise HTTPException(400, errs)
+        try:
+            return {"id": jobs.start_replay(eid)}
+        except JobBusy as e:
+            raise HTTPException(409, str(e))
+
+    @app.get("/api/experiments/{eid}/replays")
+    def replays(eid: str):
+        known(eid)
+        rows = [e for e in store.list() if e["replay_of"] == eid]
+        return [{"id": e["id"], "model": e["model"], "status": e["status"], "n_tokens": e["n_tokens"]}
+                for e in sorted(rows, key=lambda e: (e["created"] or "", e["id"]), reverse=True)]
 
     @app.get("/api/experiments")
     def list_experiments():
