@@ -1,0 +1,71 @@
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from latent_views import replay
+from latent_views.replay import check_replay, replay_spec
+
+MODEL = "unsloth/Qwen3.5-2B"
+
+
+def _decode(ids):
+    return "".join(f"t{i - 100}" for i in ids)
+
+
+def rt_for(name="other/model", vocab=1000, decode=_decode, d=16, n_layers=3):
+    return SimpleNamespace(name=name, lock=threading.RLock(), layers=[None] * n_layers,
+                           model=SimpleNamespace(config=SimpleNamespace(hidden_size=d)),
+                           tok=_Tok(vocab, decode))
+
+
+class _Tok:
+    def __init__(self, vocab, decode):
+        self.vocab, self.decode = vocab, decode
+
+    def __len__(self):
+        return self.vocab
+
+
+def _set(store, eid, **kw):
+    doc = store._read(eid)
+    for k, v in kw.items():
+        (doc["spec"] if k in doc["spec"] else doc["meta"])[k] = v
+    store._write(eid, doc)
+
+
+def test_clean_source_allowed(synthetic_store):
+    store, eid, _ = synthetic_store
+    assert check_replay(rt_for(), store, eid) == []
+
+
+@pytest.mark.parametrize("change,rt_kw,phrase", [
+    (dict(status="running"), {}, "not done"),
+    (dict(replay_of="x"), {}, "itself a replay"),
+    (dict(pool=["x"]), {}, "pools"),
+    ({}, dict(name=MODEL), "own model"),
+    ({}, dict(vocab=105), "token ids"),
+    ({}, dict(decode=lambda ids: "zz"), "decodes"),
+])
+def test_check_replay_refusals(synthetic_store, change, rt_kw, phrase):
+    store, eid, _ = synthetic_store
+    _set(store, eid, **change)
+    got = check_replay(rt_for(**rt_kw), store, eid)
+    assert len(got) == 1 and phrase in got[0]
+
+
+def test_refuses_when_disk_short(synthetic_store, monkeypatch):
+    store, eid, _ = synthetic_store
+    monkeypatch.setattr(replay, "free_bytes", lambda p: replay.RESERVE_BYTES + 10)
+    got = check_replay(rt_for(), store, eid)
+    assert len(got) == 1 and "disk" in got[0]
+
+
+def test_replay_spec_fields(synthetic_store):
+    store, eid, _ = synthetic_store
+    src = store.spec(eid)
+    s = replay_spec(rt_for(), store, eid)
+    assert s.name == "replay: " + src.name and s.model == "other/model" and s.replay_of == eid and s.pool == []
+    assert (s.type, s.samples, s.max_new_tokens, s.temperature, s.seed) == \
+        (src.type, src.samples, src.max_new_tokens, src.temperature, src.seed)
+    assert s.sets == src.sets
