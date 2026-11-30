@@ -58,8 +58,9 @@ output):
 | `Qwen/Qwen3-1.7B` | 29 × 2048 | about 120 KB | about 1.2 GB |
 
 The new-experiment form shows the estimate before it starts, and a run that would leave less than 10 GB free is
-refused. The estimate counts the prompt text without the chat template, so chat experiments come out somewhat
-larger than estimated (the persona starter: estimated 1.19 GB, 1.51 GB on disk). "All experiments" lists every
+refused. The estimate counts each prompt as the model reads it (chat template and system prompt included) plus the
+maximum of new tokens, so a run stores at most that much (the persona starter: estimated 14,776 tokens, 1.51 GB,
+and it stored exactly that: every run used its 64 new tokens). "All experiments" lists every
 experiment with its size and deletes them.
 
 ## The starters
@@ -67,17 +68,17 @@ experiment with its size and deletes them.
 The form offers three built-in experiments; each can be edited (fewer samples, fewer tokens) before it starts.
 
 - **Pirate persona** (behavior): 20 everyday prompts, set A with the system prompt "You are a pirate. Always speak
-  like a pirate." and set B with none, 4 samples each, 64 new tokens. About 11,600 tokens by the estimate, 14,800
-  stored, 1.5 GB.
+  like a pirate." and set B with none, 4 samples each, 64 new tokens. 14,776 tokens by the estimate and stored,
+  1.5 GB.
 - **Concept atlas** (atlas): 8 groups of 20 items (animals, countries, cities, emotions, numbers, foods, tools,
   programming languages), "Write a short paragraph about {item}.", 1 sample, 64 new tokens. The one run here
   stored 13,314 tokens, 1.3 GB.
 - **Mode discovery** (discovery): 106 topic seeds continued as raw text with no chat template (listed twice), and
   100 chat requests in 10 kinds (factual, unanswerable, ambiguous, should-refuse, opinion, step-by-step, casual,
-  creative, correct-the-user, multi-part), 2 samples each, 128 new tokens. The form estimates 84,680 tokens and
-  8.7 GB, more than the design's ~77,000 tokens and 7.5 GB (the topic seeds are listed twice). The true size is
-  higher still, because the estimate leaves out the chat template (the persona starter came out 28% over): roughly
-  11 GB if the persona ratio holds. With 1 sample and 64 new tokens it stored 23,072 tokens, 2.4 GB.
+  creative, correct-the-user, multi-part), 2 samples each, 128 new tokens. The form estimates 87,080 tokens and
+  8.9 GB, more than the design's ~77,000 tokens and 7.5 GB (the topic seeds are listed twice); runs that stop
+  before 128 tokens make the stored size smaller. With 1 sample and 64 new tokens it estimates 23,572 tokens and
+  stored 23,072, 2.4 GB.
 
 Discovery runs on its own after a discovery experiment's capture (k = 8, 16 and 32). It can also be run on any
 finished experiment from the Discovery tab. A cluster's "nearest atlas groups" come from the newest finished atlas
