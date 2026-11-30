@@ -1,4 +1,5 @@
 import json
+import sys
 
 import numpy as np
 
@@ -266,3 +267,91 @@ def test_discover_smooth_and_atlas(make_experiment, tmp_path):
     discover(Dataset.open(store, aid), store, aid, ks=(2,))
     doc = json.loads((store.cache_dir(aid) / "discovery-token-k2.json").read_text())
     assert all(c["nearest_atlas"] in (None, []) for layer in doc["layers"] for c in layer)
+
+
+# ---- the stability rule, piece by piece -------------------------------------------------------------------------
+# k-means is replaced by scripted labelings, so each part of the rule (4 of 5 reruns, both halves, the 0.5 bound,
+# clusters confined to one half) is tested on its own. Rows carry their index in column 0 so a half's labeling can
+# be scripted by row.
+
+import latent_views.discovery as disc_mod  # noqa: E402
+import torch  # noqa: E402
+
+N_ROWS, RUNS = 40, np.repeat(np.arange(10), 4)  # 10 runs of 4 rows
+REF = np.repeat([0, 1], 20)  # the reference: rows 0-19 and 20-39 (runs 0-4 and 5-9)
+
+
+def _halves():
+    perm = np.random.default_rng(0).permutation(np.unique(RUNS))
+    return [np.flatnonzero(np.isin(RUNS, h)) for h in (perm[:5], perm[5:])]
+
+
+def _script(monkeypatch, reruns, half=None):
+    """reruns: 5 labelings of all rows (seeds 1..5); half: rows -> labels for the half reruns (default: agree with
+    the reference)."""
+    def fake(Xt, k, seed):
+        rows = Xt[:, 0].long().cpu().numpy()
+        if len(rows) == N_ROWS:
+            return torch.from_numpy(REF if seed == 0 else np.asarray(reruns[seed - 1]))
+        return torch.from_numpy(np.asarray((half or (lambda r: REF[r]))(rows)))
+    monkeypatch.setattr(disc_mod, "_kmeans", fake)
+    X = np.zeros((N_ROWS, 2), np.float32)
+    X[:, 0] = np.arange(N_ROWS)
+    return {c.members[0]: c for c in stable_clusters(X, 2, RUNS)}  # keyed by first member: 0 = A, 20 = B
+
+
+def _broken():
+    """A labeling under which A's best Jaccard is below 0.5: A split in three (7, 7, 6 rows: best 7 / 20), B intact."""
+    lab = REF.copy()
+    lab[7:14], lab[14:20] = 2, 3
+    return lab
+
+
+def test_best_overlap_is_jaccard():
+    ref = np.array([0, 0, 0, 0, 1, 1])
+    other = np.array([0, 0, 1, 1, 1, 1])
+    # ref 0 vs other 0: 2 shared / 4 in the union = 0.5; vs other 1: 2 / 6. ref 1 vs other 1: 2 / 4 = 0.5
+    assert np.allclose(disc_mod._best_overlap(ref, other, 2), [0.5, 0.5])
+    assert np.allclose(disc_mod._best_overlap(ref, other, 3), [0.5, 0.5, 0.0])  # a label with no rows scores 0
+
+
+def test_stable_needs_4_of_5_reruns(monkeypatch):
+    four = _script(monkeypatch, [REF, REF, REF, REF, _broken()])
+    assert four[0].stable and four[20].stable
+    three = _script(monkeypatch, [REF, REF, REF, _broken(), _broken()])
+    assert not three[0].stable and three[20].stable  # only A was broken twice
+    j = disc_mod._best_overlap(REF, _broken(), 2)[0]
+    assert abs(j - 7 / 20) < 1e-12
+    assert abs(three[0].stability - (3 + 2 * j) / 5) < 1e-9  # stability is the mean of the 5 best overlaps
+
+
+def test_stable_needs_both_halves(monkeypatch):
+    first, second = _halves()
+
+    def half(rows):  # the second half scatters A's rows over three labels; the first half agrees
+        lab = REF[rows].copy()
+        if set(rows) == set(second.tolist()):
+            a = np.flatnonzero(lab == 0)
+            for i, part in enumerate(np.array_split(a, 3)):
+                lab[part] = 2 + i
+        return lab
+    out = _script(monkeypatch, [REF] * 5, half)
+    assert not out[0].stable and out[20].stable and out[0].stability == 1.0  # 5 of 5 reruns, one half fails
+
+
+def test_overlap_of_exactly_half_counts(monkeypatch):
+    lab = REF.copy()
+    lab[10:20] = 1  # A keeps 10 of its 20 rows on its own; Jaccard with label 0 is 10 / 20 = 0.5
+    assert abs(disc_mod._best_overlap(REF, lab, 2)[0] - 0.5) < 1e-12
+    out = _script(monkeypatch, [lab] * 5)
+    assert out[0].stable  # >= 0.5, not > 0.5
+
+
+def test_cluster_in_one_half_only_is_never_stable(monkeypatch):
+    first, _ = _halves()
+    ref = np.ones(N_ROWS, np.int64)
+    ref[first[:8]] = 0  # cluster 0 lives only in runs of the first half
+    monkeypatch.setattr(sys.modules[__name__], "REF", ref)
+    out = _script(monkeypatch, [ref] * 5)
+    only_first = out[int(first[0])]
+    assert not only_first.stable and only_first.stability == 1.0
