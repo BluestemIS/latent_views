@@ -5,6 +5,18 @@
 const $ = (s) => document.querySelector(s);
 const PALETTE = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4', '#46f0f0', '#f032e6', '#bcf60c', '#008080',
   '#9a6324', '#ffe119', '#808080'];
+// the color of set i: the palette for the first 12, then hues a golden angle apart (as experiments.set_color)
+function setColor(i) {
+  if (i < PALETTE.length) return PALETTE[i];
+  const h = (i * 137.508) % 360 / 360, l = 0.45, sat = 0.65;
+  const q = l < 0.5 ? l * (1 + sat) : l + sat - l * sat, p = 2 * l - q;
+  const ch = (t) => {
+    t = ((t % 1) + 1) % 1;
+    const v = t < 1 / 6 ? p + (q - p) * 6 * t : t < 1 / 2 ? q : t < 2 / 3 ? p + (q - p) * (2 / 3 - t) * 6 : p;
+    return Math.round(255 * v).toString(16).padStart(2, '0');
+  };
+  return `#${ch(h + 1 / 3)}${ch(h)}${ch(h - 1 / 3)}`;
+}
 const DEBOUNCE_MS = 250;
 
 export function fmtBytes(n) {
@@ -64,7 +76,7 @@ export function createForm({ api, context, onStarted }) {
     const name = node('input', { class: 's-name', type: 'text', autocomplete: 'off' });
     name.value = s.name ?? '';
     const color = node('input', { class: 's-color', type: 'color' });
-    color.value = s.color ?? PALETTE[i % PALETTE.length];
+    color.value = s.color ?? setColor(i);
     const kind = node('select', { class: 's-kind' });
     for (const [v, t] of [['chat', 'chat (system + user turn)'], ['raw', 'raw text (no chat template)']]) {
       const o = node('option', { value: v }, t);
@@ -229,7 +241,7 @@ export function createForm({ api, context, onStarted }) {
   $('#f-type').addEventListener('change', changeType);
   $('#f-add-set').addEventListener('click', () => {
     const n = setsBox.children.length;
-    setsBox.appendChild(setEditor({ name: `set ${n + 1}`, color: PALETTE[n % PALETTE.length], prompts: [], items: [] },
+    setsBox.appendChild(setEditor({ name: `set ${n + 1}`, color: setColor(n), prompts: [], items: [] },
       n, $('#f-type').value));
     schedule();
   });

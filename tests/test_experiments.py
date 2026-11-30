@@ -1,3 +1,4 @@
+import re
 import pytest
 from llm_common.corpus import SEEDS
 from llm_common.runtime import MODELS
@@ -125,3 +126,12 @@ def test_format_prompt_gpu(rt):
     assert "pirate" not in nosys
     raw = SetSpec("r", "#000", ["The history of"], kind="raw")
     assert format_prompt(rt.tok, raw, "The history of") == "The history of"
+
+
+def test_set_colors_never_repeat():
+    from latent_views.experiments import set_color
+    colors = [set_color(i) for i in range(40)]
+    assert colors[:12] == PALETTE and len(set(colors)) == 40
+    assert all(re.fullmatch(r"#[0-9a-f]{6}", c) for c in colors)  # what the server accepts
+    big = expand_atlas({f"g{i}": ["x"] for i in range(20)}, "{item}")
+    assert len({s.color for s in big}) == 20

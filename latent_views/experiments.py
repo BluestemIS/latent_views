@@ -15,6 +15,16 @@ PALETTE = [
     "#f032e6", "#bcf60c", "#008080", "#9a6324", "#ffe119", "#808080",
 ]
 
+
+def set_color(i: int) -> str:
+    """The color of set i: the palette for the first 12, then hues a golden angle apart (no two sets share a color).
+    latent_views/static/form.js setColor computes the same."""
+    if i < len(PALETTE):
+        return PALETTE[i]
+    import colorsys
+    r, g, b = colorsys.hls_to_rgb((i * 137.508 % 360) / 360, 0.45, 0.65)
+    return "#{:02x}{:02x}{:02x}".format(*(round(255 * c) for c in (r, g, b)))
+
 PIRATE = "You are a pirate. Always speak like a pirate."
 ATLAS_TEMPLATE = "Write a short paragraph about {item}."
 PERSONA_PROMPTS = [
@@ -44,9 +54,8 @@ def _load_seeds() -> list[str]:
 
 
 def expand_atlas(groups: dict[str, list[str]], template: str, colors: list[str] | None = None) -> list[SetSpec]:
-    colors = colors or PALETTE
     return [
-        SetSpec(name, colors[i % len(colors)], [template.format(item=x) for x in items], items=list(items), kind="chat")
+        SetSpec(name, colors[i % len(colors)] if colors else set_color(i), [template.format(item=x) for x in items], items=list(items), kind="chat")
         for i, (name, items) in enumerate(groups.items())
     ]
 
@@ -72,7 +81,7 @@ def starters(model: str) -> dict[str, ExperimentSpec]:
     assert set(SEEDS) <= set(seeds), "topic_seeds.txt must contain every llm_common SEEDS entry"
     sets = [SetSpec("topics", PALETTE[0], [x for x in seeds for _ in range(2)], kind="raw")]
     for i, (name, prompts) in enumerate(json.loads(_data("mode_prompts.json")).items(), start=1):
-        sets.append(SetSpec(name, PALETTE[i % len(PALETTE)], list(prompts), kind="chat"))
+        sets.append(SetSpec(name, set_color(i), list(prompts), kind="chat"))
     discovery = ExperimentSpec("Mode discovery", "discovery", model, sets, samples=2, max_new_tokens=128)
     return {"persona": persona, "atlas": atlas, "discovery": discovery}
 
