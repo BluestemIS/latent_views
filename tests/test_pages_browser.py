@@ -22,9 +22,14 @@ VIEWS = ((1400, "light"), (390, "dark"))
 MODEL = "unsloth/Qwen3.5-2B"
 
 
+def stub_template(messages, **kw):
+    return " ".join(m["content"] for m in messages)
+
+
 def stub_rt(n_layers=3, d=16):
     """What make_app needs from a runtime when no model is touched (as in test_server.py)."""
     return SimpleNamespace(name=MODEL, lock=threading.RLock(), encode=lambda text: [0] * len(text.split()),
+                           tok=SimpleNamespace(apply_chat_template=stub_template),
                            layers=[None] * n_layers, model=SimpleNamespace(config=SimpleNamespace(hidden_size=d)))
 
 
@@ -233,6 +238,12 @@ SELECT_TOKENS = """([a, b]) => {
 }"""
 
 
+def watch_drawn(pg):
+    """From now on, window.__minDrawn holds the fewest points the map showed (sampled every 5 ms)."""
+    pg.evaluate("""() => { window.__minDrawn = window.__lv.drawn;
+        setInterval(() => { window.__minDrawn = Math.min(window.__minDrawn, window.__lv.drawn); }, 5); }""")
+
+
 def label_text_selection(pg, name, a=2, b=4):
     """Select generated tokens a..b of the first run in the text pane and save them as a new label `name`;
     returns (run, pos of token a, pos of token b)."""
@@ -259,12 +270,14 @@ def test_label_from_text(browser, app):
         pg.goto(url)
         pg.select_option("#experiment", eid)
         view_shown(pg)
+        watch_drawn(pg)
         run, p0, p1 = label_text_selection(pg, "test")
         assert p0 >= 3  # generated tokens only: the run's 3 prompt tokens come first
         labels = get_labels(pg, url, eid)
         assert [(lab["name"], lab["spans"]) for lab in labels] == [("test", [[run, p0, p1]])]
         assert not pg.is_visible("#label-dialog")
-        readout_has(pg, "test")  # the views were recomputed: the label's separability is listed
+        readout_has(pg, "test")  # the label scores were computed: the label's separability is listed
+        assert pg.evaluate("window.__minDrawn") > 0  # the map was never blanked by the save
         pg.select_option("#color-by", "label")
         pg.click("#labels button:has-text('rename')")
         pg.fill("#labels input.rename", "renamed")
@@ -308,8 +321,8 @@ def test_label_from_lasso(browser, app):
 
 
 def test_label_while_job_runs(browser, synthetic_store):
-    """A labels PUT drops the cached views; while a job holds the GPU the recompute answers 409: the map shows the
-    server's sentence, and the view comes back when the job ends."""
+    """After a labels PUT the view's label scores need computing; while a job holds the GPU that answers 409: the map
+    keeps its points and shows the server's sentence, and the label scores come when the job ends."""
     store, eid, _ = synthetic_store
     status = {"eid": "other", "stage": None, "done": 0, "total": 0, "error": None}
     jobs = SimpleNamespace(busy=False, status=lambda: dict(status))
@@ -323,9 +336,11 @@ def test_label_while_job_runs(browser, synthetic_store):
         view_shown(pg)
         readout_has(pg, "A vs B: 0")  # scored before the job starts
         jobs.busy, status["stage"] = True, "capture"
+        watch_drawn(pg)
         label_text_selection(pg, "busy")
         pg.wait_for_function("document.getElementById('message').textContent.includes('A job is running')")
         assert pg.is_visible("#message")
+        assert pg.evaluate("window.__minDrawn") > 0 and pg.evaluate("window.__lv.view") is not None  # not blanked
         pg.wait_for_function("document.getElementById('job').textContent.includes('capture')")  # the poll saw it
         jobs.busy, status["stage"] = False, None
         pg.wait_for_function("!document.getElementById('message').textContent", timeout=10000)
@@ -759,3 +774,72 @@ def test_discovery_job_elsewhere(browser, discovery_store, make_experiment):
         pg.wait_for_selector("#flow rect.band")
         assert "running" not in pg.inner_text("#disc-status")
     check(browser, app, act, allow=("status of 409",))
+
+
+def test_delete_pooled_refused(browser, synthetic_store, make_experiment):
+    """An experiment another one pools cannot be deleted: the list shows the server's sentence naming it."""
+    store, eid, _ = synthetic_store
+    user, _ = make_experiment(store, name="pooling one", pool=[eid], seed=1)
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        pg.goto(url)
+        view_shown(pg)
+        pg.click("#exp-manage")
+        pg.wait_for_selector("#exp-dialog[open]")
+        row = pg.locator(f"#exp-rows li[data-id='{eid}']")
+        row.locator("button:has-text('Delete')").click()
+        row.locator("button:has-text('Confirm')").click()
+        pg.wait_for_function("document.getElementById('exp-note').textContent.includes('Delete those first')")
+        note = pg.inner_text("#exp-note")
+        assert "'synthetic' is pooled by: 'pooling one'" in note and user in note
+        assert pg.locator(f"#exp-rows li[data-id='{eid}'] button:has-text('Delete')").count() == 1
+        assert (store.root / eid).exists()
+        pg.click("#exp-close")
+    check(browser, app, act, allow=("status of 409",))
+
+
+def test_samples_numbered_per_prompt_text(browser, make_experiment, tmp_path):
+    """A set listing a prompt twice (as the discovery starter's topic seeds): its runs are samples 0..3."""
+    from latent_views.store import Store
+    store = Store(tmp_path / "d")
+    eid, _ = make_experiment(store, name="seeds", type="discovery", samples=2,
+                             sets={"topics": ["seed", "seed", "other"], "modes": ["m0", "m1"]})
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        pg.goto(url)
+        view_shown(pg)
+        group = pg.locator("#runs .prompt-group", has=pg.locator(".ptext", has_text="seed"))
+        assert group.locator("li > span:first-child").all_inner_texts() == [f"sample {i}" for i in range(4)]
+        other = pg.locator("#runs .prompt-group", has=pg.locator(".ptext", has_text="other"))
+        assert other.locator("li > span:first-child").all_inner_texts() == ["sample 0", "sample 1"]
+        group.locator("li").nth(3).click()
+        pg.wait_for_selector("#text .run h4")
+        assert "seed · sample 3" in pg.inner_text("#text .run h4")
+    check(browser, app, act)
+
+
+def test_whitespace_tokens_visible(browser, app_with_discovery):
+    """Tokens of spaces, line breaks or tabs only show as visible marks in the chips and passages."""
+    app, store, eid = app_with_discovery
+    path = store.cache_dir(eid) / "discovery-token-k8.json"
+    doc = json.loads(path.read_text())
+    L, c = next((L, c) for L, layer in enumerate(doc["layers"]) for c in layer if c["stable"])
+    c["top_tokens"] = [[" ", 2.0, 5], ["\n\n", 1.5, 4], ["\t", 1.2, 3], [" cat", 1.1, 3]]
+    c["passages"][0]["tokens"][:3] = [" ", "\n", " dog"]
+    path.write_text(json.dumps(doc))
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.click("#tab-discovery")
+        tab_active(pg, "discovery")
+        pg.wait_for_selector("#flow rect.band")
+        pg.click(f"#flow rect.band[data-layer='{L}'][data-id='{c['id']}']")
+        item = pg.locator(f"#clusters li.cluster.sel[data-id='{c['id']}']")
+        item.wait_for()
+        assert item.locator(".chip .tok").all_text_contents() == ["␣", "↵↵", "⇥", " cat"]
+        assert item.locator(".passage").first.locator(".toks span").all_text_contents()[:3] == ["␣", "↵", " dog"]
+    check(browser, app, act)

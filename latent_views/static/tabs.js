@@ -17,12 +17,18 @@ const TAGS = {
   mixed: 'in between',
 };
 
-// a token as shown in a chip: line breaks and tabs made visible (spaces show as the chip's padding)
-const vis = (t) => String(t).replace(/\n/g, '↵').replace(/\t/g, '→');
+// a token as shown in a chip or a passage: line breaks and tabs made visible, and a token of spaces only too (it
+// would show as an empty chip)
+const WS = { ' ': '␣', '\n': '↵', '\t': '⇥', '\r': '' };
+const vis = (t) => {
+  const s = String(t);
+  if (s && !s.trim()) return [...s].map((c) => WS[c] ?? '␣').join('') || '␣';
+  return s.replace(/\r?\n/g, '↵').replace(/\t/g, '⇥');
+};
 const pct = (x) => `${Math.round(100 * x)}%`;
 
 export function createTabs(ctx) {
-  const { S, api, el, svg, css, hexRgb, layerName, setName, setColor, promptText } = ctx;
+  const { S, api, el, svg, css, hexRgb, layerName, setName, setColor, promptText, sampleNo } = ctx;
   const enc = () => encodeURIComponent(S.eid);
   // fetched once, kept as {p (promise), v (value once it arrives)}
   const docs = new Map(); // `${eid}:${variant}:${k}` -> the discovery document (no members)
@@ -260,7 +266,7 @@ export function createTabs(ctx) {
       runs.forEach((r, i) => {
         if (r.set !== si) return;
         const li = el('li');
-        li.append(el('span', 'muted small', `${promptText(r)} · sample ${r.sample} `));
+        li.append(el('span', 'muted small', `${promptText(r)} · sample ${sampleNo(r)} `));
         const d = out[i];
         const gen = d?.tokens?.filter((t) => !t.is_prompt);
         if (!gen) li.append(el('span', 'note small', d?.error ?? 'not loaded'));
@@ -734,7 +740,7 @@ export function createTabs(ctx) {
     const r = S.runById.get(p.run);
     const div = el('button', 'passage');
     div.type = 'button';
-    div.title = r ? `${setName(r.set)} · ${promptText(r)} · sample ${r.sample}: read the run in the text pane` : '';
+    div.title = r ? `${setName(r.set)} · ${promptText(r)} · sample ${sampleNo(r)}: read the run in the text pane` : '';
     if (r) {
       const sw = el('i', 'sw');
       sw.style.background = setColor(r.set);
@@ -742,7 +748,7 @@ export function createTabs(ctx) {
     }
     const toks = el('span', 'toks');
     p.tokens.forEach((t, i) => {
-      const s = el('span', p.hit[i] ? 'hit' : null, t);
+      const s = el('span', p.hit[i] ? 'hit' : null, vis(t));
       if (p.hit[i]) s.style.setProperty('--hit', hex);
       if (i === p.at) s.classList.add('at');
       toks.appendChild(s);

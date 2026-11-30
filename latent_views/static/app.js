@@ -20,7 +20,7 @@ const LABEL_COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4', '#0
 const S = {
   info: null, experiments: [], eid: null, detail: null, runById: new Map(), labels: [],
   layer: 0, mode: 'token', dim: 3, colorBy: 'set', hidden: new Set(),
-  view: null, scores: null, selected: null, pinned: null, highlighted: [], drawn: 0,
+  view: null, scores: null, selected: null, pinned: null, highlighted: [], drawn: 0, sampleNo: new Map(),
   labelsOff: new Set(), pending: null, // label names left out of "color by: label"; the experiment a job is making
   tab: 'map', marked: [], markedWhat: '', // token rows shown on the map from the Discovery tab, and what they are
   disc: { variant: 'token', k: 8 }, // the discovery result the Discovery tab and "color by: cluster" use
@@ -63,6 +63,22 @@ function promptText(run) {
   const s = S.detail.sets[run.set];
   const item = s?.items?.[run.prompt];
   return item ?? s?.prompts?.[run.prompt] ?? `prompt ${run.prompt}`;
+}
+
+// the sample number shown for a run: its index among the runs of the same set and prompt text (a set can list a
+// prompt twice, as the discovery starter's topic seeds: its runs are samples 0..3, not 0, 1, 0, 1). Stored data keep
+// their own sample ids.
+const sampleNo = (run) => S.sampleNo.get(run.run) ?? run.sample;
+
+function numberSamples(runs) {
+  const out = new Map(), seen = new Map();
+  for (const r of [...runs].sort((a, b) => a.run - b.run)) {
+    const key = `${r.set}\u0000${promptText(r)}`;
+    const n = seen.get(key) ?? 0;
+    seen.set(key, n + 1);
+    out.set(r.run, n);
+  }
+  return out;
 }
 
 function showMessage(text) {
@@ -182,6 +198,7 @@ async function openExperiment(eid) {
     labels: [], labelsOff: new Set(), hidden: new Set(), mode: detail.spec.type === 'atlas' ? 'run' : 'token',
     marked: [], markedWhat: '' });
   S.runById = new Map(detail.runs.map((r) => [r.run, r]));
+  S.sampleNo = numberSamples(detail.runs);
   S.runStarts = detail.runs.map((r) => [r.first_row, r.run]).sort((a, b) => a[0] - b[0]);
   S.layer = Math.min(S.layer, nPoints() - 1);
   $('#experiment').value = eid;
@@ -237,6 +254,7 @@ async function loadView() {
       if (!v) {
         try {
           v = await api(`api/experiments/${encodeURIComponent(eid)}/view?layer=${layer}&mode=${mode}`);
+          v.eid = eid;
           prepare(v);
           if (seq === viewSeq) { // a view requested before a labels change embeds the old label scores
             views.set(key, v);
@@ -250,9 +268,13 @@ async function loadView() {
       }
       if (err) {
         viewFailed = true;
-        S.view = null;
-        map.setPoints({ coords: [], rows: [], regions: null }, [], null);
-        S.drawn = 0;
+        // a refetch of the view shown (after a label save) keeps its points: only its label scores are missing
+        const shown = S.view && S.view.eid === eid && S.view.mode === mode && S.view.layer === layer;
+        if (!shown) {
+          S.view = null;
+          map.setPoints({ coords: [], rows: [], regions: null }, [], null);
+          S.drawn = 0;
+        }
         showMessage(err.message);
       } else {
         viewFailed = false;
@@ -414,7 +436,9 @@ function renderReadout() {
   const pct = v ? `${Math.round(100 * v.var_ratio.slice(0, S.dim).reduce((a, b) => a + (b ?? 0), 0))}%` : '…';
   head.append(el('b', null, layerName(S.layer)), ` · PC1–${S.dim} explain ${pct}`);
   r.appendChild(head);
-  const sc = S.scores?.[S.mode]?.[S.layer] ?? v?.scores;
+  // set scores from /scores; label scores from the view (its layer's are always there; /scores has only the layers
+  // computed since the labels last changed)
+  const all = S.scores?.[S.mode]?.[S.layer], sc = all || v ? { ...all, ...v?.scores } : null;
   const sep = el('div', 'ro-sep');
   sep.title = 'Held-out balanced accuracy of a linear classifier in the full space, holding out whole prompts; ' +
     'the control is the same classifier trained on shuffled labels.';
@@ -443,15 +467,16 @@ function renderReadout() {
   }
 }
 
+let scoresSeq = 0; // bumped by a label save: scores requested before it carry the old labels' scores
 async function loadScores() {
-  const eid = S.eid;
+  const eid = S.eid, seq = ++scoresSeq;
   $('#curve-note').textContent = '';
   try {
     const sc = await api(`api/experiments/${encodeURIComponent(eid)}/scores`);
-    if (eid !== S.eid) return;
+    if (eid !== S.eid || seq !== scoresSeq) return;
     S.scores = sc;
   } catch (e) {
-    if (eid !== S.eid) return;
+    if (eid !== S.eid || seq !== scoresSeq) return;
     S.scores = null;
     $('#curve-note').textContent = e.message;
   }
@@ -599,7 +624,7 @@ function renderLabels() {
   }
 }
 
-// ---- labels: from a text selection or a lasso, saved with PUT (which drops the server's cached views and scores) --
+// ---- labels: from a text selection or a lasso, saved with PUT (the server recomputes only the label scores) ------
 
 // spans [run, start_pos, end_pos] of consecutive generated positions, from {run: [pos, ...]}
 function toSpans(byRun) {
@@ -696,8 +721,9 @@ async function saveLabelDialog() {
   }
 }
 
-// PUT the whole label list; on success the views and scores are reloaded (they embed label scores). Errors go to
-// `note` (the left panel's by default). Returns whether it was saved.
+// PUT the whole label list; on success the label scores are reloaded: the view shown stays drawn while its layer's
+// label scores are fetched (the server keeps the geometry), and the set scores stay. Errors go to `note` (the left
+// panel's by default). Returns whether it was saved.
 async function saveLabels(next, note = $('#label-note')) {
   const eid = S.eid;
   note.textContent = '';
@@ -714,10 +740,14 @@ async function saveLabels(next, note = $('#label-note')) {
   for (const n of [...S.labelsOff]) if (!names.has(n)) S.labelsOff.delete(n);
   renderLabels();
   tabs.labelsChanged();
-  for (const k of [...views.keys()]) if (k.startsWith(`${eid}:`)) views.delete(k);
-  ++viewSeq; // a view in flight was computed with the old labels: it is fetched again
-  S.scores = null;
+  for (const k of [...views.keys()]) if (k.startsWith(`${eid}:`)) views.delete(k); // they carry old label scores
+  ++viewSeq; // a view in flight carries the old labels' scores: it is fetched again
+  const sets = new Set((S.detail.sets || []).map((s) => s.name));
+  const setsOnly = (sc) => Object.fromEntries(Object.entries(sc ?? {}).filter(([k]) => sets.has(k)));
+  if (S.scores) S.scores = Object.fromEntries(Object.entries(S.scores).map(([m, per]) => [m, per.map(setsOnly)]));
+  if (S.view) S.view = { ...S.view, scores: setsOnly(S.view.scores) };
   draw(); // the points stay where they are; label colors change now, label scores when the view returns
+  renderReadout();
   loadScores();
   loadView();
   return true;
@@ -750,7 +780,7 @@ function renderRuns() {
         const li = el('li');
         li.dataset.run = r.run;
         li.tabIndex = 0;
-        li.append(el('span', null, `sample ${r.sample}`), el('span', 'muted small', ` ${r.n_generated} tokens`));
+        li.append(el('span', null, `sample ${sampleNo(r)}`), el('span', 'muted small', ` ${r.n_generated} tokens`));
         const pin = el('button', 'pin', 'pin');
         pin.type = 'button';
         pin.title = 'Show this run below the selected one';
@@ -775,7 +805,7 @@ function otherCondition(run) {
   if (!r || (S.detail.sets || []).length !== 2) return null;
   const text = promptText(r);
   const cands = S.detail.runs.filter((o) => o.set !== r.set && promptText(o) === text);
-  return (cands.find((o) => o.sample === r.sample) ?? cands[0])?.run ?? null;
+  return (cands.find((o) => sampleNo(o) === sampleNo(r)) ?? cands[0])?.run ?? null;
 }
 
 function selectRun(run, row = null) {
@@ -832,7 +862,7 @@ async function loadText(row = null) {
     box.appendChild(div);
     const auto = i === 1 && d.run === otherCondition(S.selected);
     const title = `${i === 1 ? (auto ? 'Same prompt, other condition: ' : 'Pinned: ') : ''}${setName(r.set)} · ` +
-      `${promptText(r)} · sample ${r.sample}`;
+      `${promptText(r)} · sample ${sampleNo(r)}`;
     return renderRun(div, d, {
       tint: two, colors: [setColor(0), setColor(1)], scale, title,
       onHover: (row) => hoverRow(row == null ? null : (S.mode === 'token' ? row : d.run)),
@@ -949,7 +979,8 @@ async function pollOnce() {
 const map = createMap($('#map'), { onHover: onMapHover, onClick: onMapClick,
   onLasso: (rows) => openLabelDialog(spansOfRows(rows, S.mode === 'run')) });
 const tabs = createTabs({
-  S, api, el, svg, css, hexRgb, layerName, setName, setColor, promptText, runTokens, runOfTokenRow, spansOfRows,
+  S, api, el, svg, css, hexRgb, layerName, setName, setColor, promptText, sampleNo, runTokens, runOfTokenRow,
+  spansOfRows,
   openLabelDialog, selectRun, draw, renderControls, setMarked, pollJob,
   setLayer: (k) => setLayer(k),
   showMap: () => map.resize(),
