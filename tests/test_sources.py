@@ -34,9 +34,11 @@ def test_resolve_rejects(discovery_store):
     import json
     layers = json.loads((store.cache_dir(eid) / "discovery-token-k8.json").read_text())["layers"]
     bad = [(L, c["id"]) for L, cs in enumerate(layers) if L >= 1 for c in cs if not c["stable"]]
-    if bad:
-        with pytest.raises(FindingError, match="stable"):
-            resolve(ds, store, eid, "cluster", bad[0][0], variant="token", k=8, cluster=bad[0][1])
+    assert bad
+    with pytest.raises(FindingError, match="stable"):
+        resolve(ds, store, eid, "cluster", bad[0][0], variant="token", k=8, cluster=bad[0][1])
+    with pytest.raises(FindingError, match="does not exist"):
+        resolve(ds, store, eid, "cluster", ds.n_points, variant="token", k=8, cluster=0)
 
 
 def test_resolve_cluster(discovery_store):
@@ -116,3 +118,34 @@ def test_save_load_roundtrip(tmp_path, make_experiment):
     got = load(store, eid, f.key())
     assert got["F"] == 1.5 and got["rows"] == [1, 2] and Finding.from_dict(got["finding"]) == f
     assert (store.cache_dir(eid) / "sources-set-L3-a.json").exists()
+
+
+def _check_size(ds, store, m, L):
+    h = ds.layer(L).astype(np.float64)
+    diff = h[m].mean(0) - h[ds.generated()].mean(0)
+    u, F = finding_size(ds, store, m, L)
+    assert F == pytest.approx(np.linalg.norm(diff), rel=1e-6)
+    assert u == pytest.approx(diff / np.linalg.norm(diff), rel=1e-6, abs=1e-9)
+
+
+def test_finding_size_definition(make_experiment, tmp_path):
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    pid, _ = make_experiment(store, name="pooled", seed=1, sets={"C": ["q0", "q1"], "D": ["q0", "q1"]})
+    eid, _ = make_experiment(store, name="main", pool=[pid], seed=2)
+    store.save_labels(eid, [{"name": "sub", "spans": [[0, 4, 6], [3, 3, 8]]}])
+    ds = Dataset.open(store, eid)
+    for kind, name in (("set", "A"), ("set", "C"), ("label", "sub")):
+        _, m = resolve(ds, store, eid, kind, 3, name=name)
+        _check_size(ds, store, m, 3)
+    _check_size(ds, store, resolve(ds, store, eid, "set", 2, name="A")[1], 2)
+
+
+def test_resolve_duplicate_set_name(make_experiment, tmp_path):
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    pid, _ = make_experiment(store, name="pooled", seed=1)
+    eid, _ = make_experiment(store, name="main", pool=[pid], seed=2)
+    ds = Dataset.open(store, eid)
+    with pytest.raises(FindingError, match="'A'"):
+        resolve(ds, store, eid, "set", 3, name="A")

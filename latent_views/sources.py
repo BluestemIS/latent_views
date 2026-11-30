@@ -60,9 +60,13 @@ def resolve(ds: Dataset, store: Store, eid: str, kind: str, layer: int, name: st
         raise FindingError(f"Layer {layer} does not exist: this experiment has readout points 0 to {ds.n_points - 1}.")
     gen = ds.generated()
     if kind == "set":
-        idx = next((i for i, s in enumerate(ds.sets) if s.name == name), None)
-        if idx is None:
+        hits = [i for i, s in enumerate(ds.sets) if s.name == name]
+        if not hits:
             raise FindingError(f"There is no set named '{name}'.")
+        if len(hits) > 1:
+            raise FindingError(f"More than one set is named '{name}' (the experiment and its pooled experiments "
+                               f"share the name), so it is ambiguous.")
+        idx = hits[0]
         finding, mask = Finding("set", layer, name), (ds.tokens.set == idx) & gen
     elif kind == "label":
         label = next((x for x in ds.labels if x.get("name") == name), None)
