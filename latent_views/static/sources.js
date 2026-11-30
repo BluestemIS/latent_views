@@ -319,10 +319,12 @@ export function createSources(ctx) {
     head.append(line('small', 'Direct shares of all components: ', acc));
     if (res.ablation_top) {
       const skipped = (res.ablation_skipped || []).includes('embed') ? ' The embedding is not ablated.' : '';
-      const net = res.ablation_nonmembers_used ? ', net of how much their other tokens move' : '';
+      const others = res.ablation_other_runs ? ` and in ${res.ablation_other_runs} runs without members` : '';
+      const net = res.ablation_nonmembers_used ? `, net of how much the other tokens move (in those runs${others})` : '';
       head.append(line('small', `Ablation: the top ${res.ablation_top} components by direct share, each replaced by ` +
         `its mean over the baseline tokens, on ${res.ablation_runs} member runs (where the finding measures ` +
         `${num(res.F_clean)})${net}.${skipped}`));
+      if (res.ablation_warning) head.append(line('note small src-abl-warning', res.ablation_warning));
     }
   }
 

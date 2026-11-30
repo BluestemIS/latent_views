@@ -271,6 +271,29 @@ def test_ablate_without_caps_asks_for_direct(synthetic_store):
         ablate(None, ds, store, eid, f, m)
 
 
+CAPS = {"cap": 200, "baseline_cap": 100}
+
+
+def _replay(monkeypatch, sources, ds, m, fn=lambda r, x: None, max_runs=32):
+    """A fake forward replaying the stored states at layer 3 of each run ablate visits (the tested member runs, then
+    the member-free ones), with fn(token rows of the run, x [batch rows, T, d] float64) editing them in place first.
+    Returns the runtime stub."""
+    import torch
+    rt = SimpleNamespace(dev="cpu", lock=threading.RLock(), layers=[_Layer() for _ in range(3)])
+    h = torch.tensor(ds.layer(3), dtype=torch.float64)
+    t = ds.tokens
+    runs = list(sources._ablation_rows(ds, m, CAPS, max_runs)[0]) + list(sources.ablation_other_runs(ds, m, CAPS))
+
+    def fake_forward(rt_, ids, rows, positions=None):
+        r = np.flatnonzero(t.run == runs.pop(0))
+        r = r[np.argsort(t.pos[r], kind="stable")]
+        x = h[r][None].repeat(len(rows), 1, 1)
+        fn(r, x)
+        rt_.layers[2].hook(None, None, (x.float(),))
+    monkeypatch.setattr(sources, "forward", fake_forward)
+    return rt
+
+
 @pytest.mark.parametrize("flip", [0.0, -1.0])
 def test_ablate_refuses_vanished_or_flipped_finding(synthetic_store, monkeypatch, flip):
     """When the clean replay gives the finding no size, or the opposite sign to the direct pass's F, the fractions
@@ -281,89 +304,118 @@ def test_ablate_refuses_vanished_or_flipped_finding(synthetic_store, monkeypatch
     ds = Dataset.open(store, eid)
     f, m = resolve(ds, store, eid, "set", 3, name="A")
     u, F = finding_size(ds, store, m, 3)
-    _fake_direct(store, eid, f, F, cap=200, baseline_cap=100)
-    _, _, base = sources._ablation_rows(ds, m, {"cap": 200, "baseline_cap": 100})
-    base_proj = float(ds.layer(3)[base].mean(0, dtype=np.float64) @ u)
-    rt = SimpleNamespace(dev="cpu", lock=threading.RLock(), layers=[_Layer() for _ in range(3)])
-    c = base_proj + flip * F  # every position projects to c: F_clean = flip * F
+    _fake_direct(store, eid, f, F, **CAPS)
+    is_mem = np.isin(np.arange(len(ds.tokens)), m)
 
-    def fake_forward(rt_, ids, rows, positions=None):
-        x = torch.tensor(np.tile(c * u, (len(rows), len(ids), 1)), dtype=torch.float32)
-        rt_.layers[2].hook(None, None, (x,))
-    monkeypatch.setattr(sources, "forward", fake_forward)
+    def fn(r, x):  # members project to flip * F, every other token to 0: F_clean = flip * F
+        x[:] = torch.from_numpy(np.where(is_mem[r], flip * F, 0.0))[None, :, None] * torch.from_numpy(u)
+    rt = _replay(monkeypatch, sources, ds, m, fn)
     with pytest.raises(FindingError) as e:
         sources.ablate(rt, ds, store, eid, f, m)
     assert str(e.value).endswith(".") and ("opposite" in str(e.value) if flip else "no size" in str(e.value))
 
 
+def test_ablation_other_runs(make_experiment, tmp_path):
+    """Member-free runs of the direct pass's baseline sample, seeded, at most ABLATION_OTHER_RUNS."""
+    from latent_views.sources import ABLATION_OTHER_RUNS, ablation_other_runs
+    from latent_views.store import Store
+    assert ABLATION_OTHER_RUNS == 16
+    store = Store(tmp_path / "data")
+    eid, _ = make_experiment(store, sets={"A": [f"a{i}" for i in range(10)], "B": [f"b{i}" for i in range(90)]},
+                             samples=2)
+    ds = Dataset.open(store, eid)
+    _, m = resolve(ds, store, eid, "set", 2, name="A")
+    member_runs = set(np.unique(ds.tokens.run[m]).tolist())
+    for caps in ({"cap": 10, "baseline_cap": 60}, {"cap": 200, "baseline_cap": 100}):
+        _, rb, *_ = sample_rows(ds, m, **caps)
+        ro = ablation_other_runs(ds, m, caps)
+        assert len(ro) == 16 and np.all(np.diff(ro) > 0)
+        assert set(ro.tolist()) <= set(rb.tolist()) and not set(ro.tolist()) & member_runs
+        assert np.array_equal(ro, ablation_other_runs(ds, m, caps))  # seeded
+        assert len(ablation_other_runs(ds, m, caps, cap=3)) == 3
+        assert not np.array_equal(ro, ablation_other_runs(ds, m, caps, seed=1))
+
+
 def test_ablate_records_tested_count(synthetic_store, monkeypatch):
-    """ablation_top is the number of nodes tested (fewer than top when fewer nodes exist)."""
-    import torch
+    """ablation_top is the number of nodes tested (fewer than top when fewer nodes exist). Set A: every generated
+    token of its runs is a member, so the other tokens are those of the member-free baseline runs; F_clean is the
+    members' mean minus theirs."""
     from latent_views import sources
     store, eid, _ = synthetic_store
     ds = Dataset.open(store, eid)
     f, m = resolve(ds, store, eid, "set", 3, name="A")
     u, F = finding_size(ds, store, m, 3)
-    _fake_direct(store, eid, f, F, cap=200, baseline_cap=100)
-    rt = SimpleNamespace(dev="cpu", lock=threading.RLock(), layers=[_Layer() for _ in range(3)])
-    h = torch.tensor(ds.layer(3), dtype=torch.float32)
-    t = ds.tokens
-
-    def fake_forward(rt_, ids, rows, positions=None):  # replays the stored states of the run with these rows
-        run = fake_forward.runs.pop(0)
-        r = np.flatnonzero(t.run == run)
-        r = r[np.argsort(t.pos[r], kind="stable")]
-        rt_.layers[2].hook(None, None, (h[r][None].expand(len(rows), -1, -1),))
-    fake_forward.runs = list(sources._ablation_rows(ds, m, {"cap": 200, "baseline_cap": 100})[0])
-    monkeypatch.setattr(sources, "forward", fake_forward)
+    _fake_direct(store, eid, f, F, **CAPS)
+    ro = sources.ablation_other_runs(ds, m, CAPS)
+    assert len(ro) == 8  # the 8 runs without set A
+    rt = _replay(monkeypatch, sources, ds, m)
     a = sources.ablate(rt, ds, store, eid, f, m, top=20)
-    assert a["ablation_top"] == 1 and a["F_clean"] == pytest.approx(F, rel=1e-3)
-    # set A: every generated token of its runs is a member, so no non-members: the member-only fallback
-    ab = next(c for c in a["components"] if c["key"] == "L0.MLP")["ablation"]
-    assert ab["baseline_shift"] is None and a["ablation_nonmembers_used"] == 0
-    assert ab["effect"] == ab["member_shift"] == pytest.approx(0, abs=1e-4)
-
-
-def _replay(monkeypatch, sources, ds, m, shift):
-    """A fake forward replaying the stored states of each tested run (in _ablation_rows order); the ablated rows add
-    shift(rows of the run) * u at layer 3. Returns the runtime stub."""
-    import torch
-    rt = SimpleNamespace(dev="cpu", lock=threading.RLock(), layers=[_Layer() for _ in range(3)])
-    h = torch.tensor(ds.layer(3), dtype=torch.float64)
     t = ds.tokens
-    runs = list(sources._ablation_rows(ds, m, {"cap": 200, "baseline_cap": 100})[0])
+    other = np.flatnonzero(np.isin(t.run, ro) & ds.generated())
+    h = ds.layer(3)
+    F_mn = h[m].mean(0, dtype=np.float64) @ u - h[other].mean(0, dtype=np.float64) @ u
+    assert a["ablation_top"] == 1 and a["F_clean"] == pytest.approx(F_mn, rel=1e-4)
+    assert a["ablation_runs"] == 8 and a["ablation_other_runs"] == 8 and a["ablation_nonmembers_used"] == len(other)
+    assert a["ablation_warning"] is None
+    ab = next(c for c in a["components"] if c["key"] == "L0.MLP")["ablation"]
+    assert ab["baseline_shift"] == pytest.approx(0, abs=1e-4) and ab["effect"] == pytest.approx(0, abs=1e-4)
 
-    def fake_forward(rt_, ids, rows, positions=None):
-        r = np.flatnonzero(t.run == runs.pop(0))
-        r = r[np.argsort(t.pos[r], kind="stable")]
-        x = h[r][None].repeat(len(rows), 1, 1)
-        x[1:] += torch.from_numpy(shift(r))[:, None] * torch.from_numpy(fake_forward.u)[None]
-        rt_.layers[2].hook(None, None, (x.float(),))
-    monkeypatch.setattr(sources, "forward", fake_forward)
-    return rt, fake_forward
+
+def test_ablate_without_other_tokens_warns(synthetic_store, monkeypatch):
+    """Every run has members and the tested run is all members: N is empty, so the member-only fallback with a
+    warning."""
+    import torch
+    from latent_views import sources
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    t, gen = ds.tokens, ds.generated()
+    rm_all = np.unique(t.run[gen])
+    chosen = int(np.random.default_rng([0, 2]).choice(rm_all, 1, replace=False)[0])  # _ablation_rows' pick
+    spans = []
+    for r in rm_all.tolist():
+        pos = t.pos[(t.run == r) & gen]
+        spans.append([r, int(pos.min()), int(pos.max()) if r != (chosen + 1) % 16 else int(pos.min())])
+    store.save_labels(eid, [{"name": "most", "spans": spans}])
+    ds = Dataset.open(store, eid)
+    f, m = resolve(ds, store, eid, "label", 3, name="most")
+    u, F = finding_size(ds, store, m, 3)
+    _fake_direct(store, eid, f, F, **CAPS)
+    assert sources._ablation_rows(ds, m, CAPS, 1)[0].tolist() == [chosen]
+    assert len(sources.ablation_other_runs(ds, m, CAPS)) == 0
+    shift = 0.3
+    rt = _replay(monkeypatch, sources, ds, m, lambda r, x: x[1:].add_(shift * torch.from_numpy(u)),
+                 max_runs=1)
+    a = sources.ablate(rt, ds, store, eid, f, m, max_runs=1)
+    assert a["ablation_nonmembers_used"] == 0 and a["ablation_other_runs"] == 0
+    assert a["ablation_warning"] == "No other tokens to compare against: effects may include shifts of every token."
+    ab = next(c for c in a["components"] if c["key"] == "L0.MLP")["ablation"]
+    assert ab["baseline_shift"] is None and ab["effect"] == ab["member_shift"] == pytest.approx(-shift, abs=1e-4)
 
 
 def test_ablate_nets_out_a_shift_of_every_token(synthetic_store, monkeypatch):
-    """A label (members and non-members share runs): an ablation that moves every token of the tested runs by the
-    same amount along u has no effect; one that moves only the members by d has effect d. F_clean is the members'
-    mean minus the non-members' over the tested runs."""
+    """A label (members and non-members share runs): an ablation that moves every token by the same amount along u
+    has no effect; one that moves only the members by d has effect d. The other tokens are the non-members of the
+    member runs and the generated tokens of the member-free runs; F_clean is the members' mean minus theirs."""
+    import torch
     from latent_views import sources
     store, eid, _ = synthetic_store
     store.save_labels(eid, [{"name": "lab", "spans": [[0, 3, 5], [1, 3, 6], [2, 4, 7]]}])
     ds = Dataset.open(store, eid)
     f, m = resolve(ds, store, eid, "label", 3, name="lab")
     u, F = finding_size(ds, store, m, 3)
-    _fake_direct(store, eid, f, F, cap=200, baseline_cap=100)
-    rm, mem, _ = sources._ablation_rows(ds, m, {"cap": 200, "baseline_cap": 100})
+    _fake_direct(store, eid, f, F, **CAPS)
+    rm, mem, _ = sources._ablation_rows(ds, m, CAPS)
+    ro = sources.ablation_other_runs(ds, m, CAPS)
     t = ds.tokens
-    non = np.flatnonzero(np.isin(t.run, rm) & ds.generated() & ~np.isin(np.arange(len(t)), mem))
-    assert len(non) > 0
+    is_mem = np.isin(np.arange(len(t)), mem)
+    non = np.flatnonzero(np.isin(t.run, np.concatenate([rm, ro])) & ds.generated() & ~is_mem)
+    assert len(ro) == 13 and np.isin(t.run[non], rm).any()
     h = ds.layer(3)
     F_mn = h[mem].mean(0, dtype=np.float64) @ u - h[non].mean(0, dtype=np.float64) @ u
     assert F_mn > 0
+    u_t = torch.from_numpy(u)
 
-    rt, ff = _replay(monkeypatch, sources, ds, m, lambda r: np.full(len(r), -0.8))
-    ff.u = u
+    rt = _replay(monkeypatch, sources, ds, m, lambda r, x: x[1:].add_(-0.8 * u_t))
     a = sources.ablate(rt, ds, store, eid, f, m)
     ab = next(c for c in a["components"] if c["key"] == "L0.MLP")["ablation"]
     assert set(ab) == {"effect", "frac", "disagree", "member_shift", "baseline_shift"}
@@ -371,10 +423,11 @@ def test_ablate_nets_out_a_shift_of_every_token(synthetic_store, monkeypatch):
     assert ab["effect"] == pytest.approx(0, abs=1e-4) and ab["frac"] == pytest.approx(0, abs=1e-4)
     assert ab["disagree"]  # direct 0.9 of F, ablation 0
     assert a["F_clean"] == pytest.approx(F_mn, rel=1e-4) and a["ablation_nonmembers_used"] == len(non)
+    assert a["ablation_other_runs"] == 13 and a["ablation_warning"] is None
 
-    is_mem = np.isin(np.arange(len(t)), mem)
-    rt, ff = _replay(monkeypatch, sources, ds, m, lambda r: np.where(is_mem[r], -0.5 * F_mn, 0.0))
-    ff.u = u
+    def members_only(r, x):
+        x[1:] += torch.from_numpy(np.where(is_mem[r], -0.5 * F_mn, 0.0))[:, None] * u_t
+    rt = _replay(monkeypatch, sources, ds, m, members_only)
     a = sources.ablate(rt, ds, store, eid, f, m)
     ab = next(c for c in a["components"] if c["key"] == "L0.MLP")["ablation"]
     assert ab["baseline_shift"] == pytest.approx(0, abs=1e-4)

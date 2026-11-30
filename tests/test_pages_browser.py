@@ -976,6 +976,7 @@ def app_with_sources(synthetic_store, monkeypatch):
             frac = c["frac"] * (0.2 if i == 1 else 0.95)
             c["ablation"] = {"effect": frac * 1.9, "frac": frac, "disagree": i == 1}
         r.update(F_clean=1.9, ablation_top=len(tested), ablation_runs=8, ablation_members_used=48,
+                 ablation_other_runs=0, ablation_nonmembers_used=0, ablation_warning=sources.NO_OTHER_TOKENS,
                  ablation_skipped=[sources.EMBEDDING])
         progress(1, 1)
         sources.save(store, eid, finding, r)
@@ -1034,6 +1035,9 @@ def test_sources_tab(browser, app_with_sources):
         assert pg.locator("#src-list li .src-abl.tested").count() == 5
         assert "not tested" in pg.locator("#src-list li").nth(6).inner_text()
         assert "8 member runs" in pg.inner_text("#src-head")
+        warn = pg.locator("#src-head .src-abl-warning")
+        assert warn.is_visible() and warn.inner_text() == ("No other tokens to compare against: effects may include "
+                                                           "shifts of every token.")
         # the saved results: the stale label result is greyed with its sentence
         pg.click("#src-saved-box summary")  # folded while a result is shown
         stale = pg.locator("#src-saved li.stale")

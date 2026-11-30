@@ -9,6 +9,7 @@ import torch
 from latent_views.capture import capture_experiment, n_points
 from latent_views.dataset import Dataset
 from latent_views.sources import (EMBEDDING, FindingError, _ablation_rows, _head_vectors, _project, ablate,
+                                  ablation_other_runs,
                                   component_means, direct, finding_size, load, means_path, resolve, run_ids,
                                   sample_rows, sample_warning, save)
 from latent_views.store import ExperimentSpec, SetSpec, Store
@@ -194,8 +195,9 @@ def test_ablate_requires_direct(rt, small_real):
 
 
 def test_ablate_strong_component(rt, small_real):
-    """Ablating the largest-share node reduces the finding (effect has its share's sign); the clean replay of the
-    same rows matches the stored states' F; the embedding is never tested."""
+    """Ablating the largest-share node reduces the finding (effect has its share's sign); set A's runs are all
+    members, so the other tokens are those of the three set B runs (member-free baseline runs), and the clean replay
+    gives the stored states' members-minus-others size; the embedding is never tested."""
     store, eid = small_real
     ds = Dataset.open(store, eid)
     finding, members = resolve(ds, store, eid, "set", 6, name="A")
@@ -203,7 +205,8 @@ def test_ablate_strong_component(rt, small_real):
     calls = []
     a = ablate(rt, ds, store, eid, finding, members, top=5, progress=lambda d, t: calls.append((d, t)))
     assert load(store, eid, finding.key()) == json.loads(json.dumps(a))  # saved
-    assert a["ablation_runs"] == 3 and calls[-1] == (3, 3)
+    assert a["ablation_runs"] == 3 and a["ablation_other_runs"] == 3 and calls[-1] == (6, 6)
+    assert a["ablation_warning"] is None
     assert a["ablation_top"] == 5 and a["ablation_skipped"] == [EMBEDDING]
     tested = [c for c in a["components"] if c["ablation"] is not None]
     nodes = [c for c in r["components"] if c["kind"] != "embedding"]
@@ -213,27 +216,30 @@ def test_ablate_strong_component(rt, small_real):
         ab = c["ablation"]
         assert set(ab) == {"effect", "frac", "disagree", "member_shift", "baseline_shift"}
         assert np.isfinite(ab["effect"]) and ab["frac"] == pytest.approx(ab["effect"] / a["F_clean"])
-        # set A: every generated token of its runs is a member, so the member-only fallback
-        assert ab["baseline_shift"] is None and ab["effect"] == ab["member_shift"]
-    assert a["ablation_nonmembers_used"] == 0
+        assert ab["baseline_shift"] is not None
+        assert ab["effect"] == pytest.approx(ab["member_shift"] - ab["baseline_shift"], abs=1e-9)
     top1 = tested[0]
     assert np.sign(top1["ablation"]["effect"]) == np.sign(top1["share"]), top1
-    # F_clean (replayed, no intervention) equals the stored states' F over the same member and baseline rows
-    rm, mem, base = _ablation_rows(ds, members, a)
-    assert len(rm) == 3 and a["ablation_members_used"] == len(mem)
+    # F_clean (replayed, no intervention) equals the stored states' members minus the other runs' tokens
+    rm, mem, _ = _ablation_rows(ds, members, a)
+    ro = ablation_other_runs(ds, members, a)
+    t = ds.tokens
+    other = np.flatnonzero(np.isin(t.run, ro) & ds.generated())
+    assert len(rm) == 3 and a["ablation_members_used"] == len(mem) and a["ablation_nonmembers_used"] == len(other)
+    assert set(ro.tolist()).isdisjoint(t.run[members].tolist())
     h = ds.layer(6)
     u, _ = finding_size(ds, store, members, 6)
-    F_s = h[mem].mean(0, dtype=np.float64) @ u - h[base].mean(0, dtype=np.float64) @ u
+    F_s = h[mem].mean(0, dtype=np.float64) @ u - h[other].mean(0, dtype=np.float64) @ u
     assert a["F_clean"] == pytest.approx(F_s, rel=3e-2)
-    assert a["F_clean"] == pytest.approx(a["F"], rel=3e-2)  # every member run tested here
     # a smaller re-run clears the old ablations
     a = ablate(rt, ds, store, eid, finding, members, top=1)
     assert sum(c["ablation"] is not None for c in a["components"]) == 1
 
 
 def test_ablate_single_run(rt, small_real):
-    """A hand label on one run, with sampled direct caps: ablation uses that one run; its other generated tokens are
-    the non-members, so F_clean is the members' mean minus theirs and each effect nets out their shift."""
+    """A hand label on one run, with sampled direct caps: ablation tests that one run; the other tokens are its
+    non-member generated tokens plus those of the member-free runs of the direct pass's baseline sample, so F_clean
+    is the members' mean minus theirs and each effect nets out their shift."""
     store, eid = small_real
     t = store.tokens(eid)
     n_prompt = int(t.is_prompt[t.run == 2].sum())
@@ -252,7 +258,9 @@ def test_ablate_single_run(rt, small_real):
         assert ab["baseline_shift"] is not None
         assert ab["effect"] == pytest.approx(ab["member_shift"] - ab["baseline_shift"], abs=1e-9)
     t = ds.tokens
-    non = np.flatnonzero((t.run == 2) & ds.generated() & ~np.isin(np.arange(len(t)), mem))
+    ro = ablation_other_runs(ds, members, a)
+    assert set(ro.tolist()) == set(rb.tolist()) - {2} and a["ablation_other_runs"] == len(ro)
+    non = np.flatnonzero(np.isin(t.run, np.append(ro, 2)) & ds.generated() & ~np.isin(np.arange(len(t)), mem))
     assert a["ablation_nonmembers_used"] == len(non) > 0
     h = ds.layer(5)
     u, _ = finding_size(ds, store, members, 5)
@@ -331,6 +339,7 @@ def test_api_direct_then_ablate(rt, small_real):
     assert s["error"] is None
     a = client.get(f"{base}/set-L7-b-df7e70e5").json()
     assert a["ablation_top"] == 3 and sum(c["ablation"] is not None for c in a["components"]) == 3
-    assert a["F_clean"] == pytest.approx(a["F"], rel=3e-2)
+    assert a["F_clean"] > 0 and a["ablation_warning"] is None and a["ablation_other_runs"] == 3
+    assert all(c["ablation"]["baseline_shift"] is not None for c in a["components"] if c["ablation"])
     assert {"key": "set-L7-b-df7e70e5", "finding": a["finding"], "has_ablation": True,
             "stale": False} in client.get(base).json()

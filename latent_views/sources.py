@@ -21,7 +21,7 @@ from latent_views.store import Store, _slug
 
 __all__ = ["Finding", "FindingError", "resolve", "spans_hash", "members_hash", "finding_size", "select_runs", "run_ids",
            "save", "load", "sample_rows", "sample_warning", "direct", "means_path", "component_means", "disagree",
-           "DISAGREE_FLOOR", "ablation_effects", "ablate"]
+           "DISAGREE_FLOOR", "ABLATION_OTHER_RUNS", "ablation_effects", "ablation_other_runs", "ablate"]
 
 
 class FindingError(Exception):
@@ -346,6 +346,21 @@ def _ablation_rows(ds: Dataset, members: np.ndarray, result: dict, max_runs: int
     return rm, mem, base
 
 
+ABLATION_OTHER_RUNS = 16
+NO_OTHER_TOKENS = "No other tokens to compare against: effects may include shifts of every token."
+
+
+def ablation_other_runs(ds: Dataset, members: np.ndarray, result: dict, cap: int = ABLATION_OTHER_RUNS,
+                        seed: int = 0) -> np.ndarray:
+    """Up to `cap` runs (seeded, ascending) of the direct pass's baseline runs (sample_rows, from its stored caps) that
+    contain no member row: their generated rows join the non-member side of an ablation."""
+    _, rb, _, _, _ = sample_rows(ds, members, result["cap"], result["baseline_cap"])
+    free = np.setdiff1d(rb, np.unique(ds.tokens.run[np.asarray(members)]))
+    if len(free) > cap:
+        free = np.sort(np.random.default_rng([seed, 3]).choice(free, cap, replace=False))
+    return free
+
+
 def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: np.ndarray, top: int = 20,
            max_runs: int = 32, progress: Callable[[int, int], None] = lambda done, total: None) -> dict:
     """Mean ablation of the `top` nodes by |direct share| (the embedding is not a node and is never ablated; the result
@@ -353,19 +368,20 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
     (component_means), on up to `max_runs` of the direct pass's member runs (seeded), one batch per run with one row
     per tested node plus a clean row. The residual at L is read with a hook on decoder layer L-1.
 
-    Per batch row, two means of h_L . u over those runs (weighted by tokens): M over the member rows and N over the
-    other generated rows (the non-members). An ablation that shifts every token moves N as much as M, which is not a
-    loss of the finding, so
+    The same batches run on up to ABLATION_OTHER_RUNS member-free runs of the direct pass's baseline sample
+    (ablation_other_runs). Per batch row, two means of h_L . u (weighted by tokens): M over the member rows of the
+    member runs, and N over the other tokens: the non-member generated rows of the member runs plus every generated
+    row of the member-free runs. An ablation that shifts every token moves N as much as M, which is not a loss of the
+    finding, so
         effect_c = [M_clean - M_ablated] - [N_clean - N_ablated]   (member_shift - baseline_shift)
-    (ablation_effects). N pools the tested runs, so a run that is all members uses the others' non-members. When no
-    tested run has a non-member (a set: every generated token of its runs is a member), effect_c is the member shift
-    alone and baseline_shift is null. F_clean = M_clean - N_clean, the finding's size on the tested runs (without
-    non-members, M_clean minus the direct pass's baseline from the stored states over its baseline rows; that equals
-    F when every member run is tested). An ablation's frac is effect / F_clean, compared with the direct frac for the
+    (ablation_effects), and F_clean = M_clean - N_clean. Only when N is empty (every run has members) is effect_c the
+    member shift alone, baseline_shift null, F_clean M_clean minus the direct pass's baseline from the stored states,
+    and the result's ablation_warning says so. An ablation's frac is effect / F_clean, compared with the direct frac for the
     disagree flag. A clean replay that gives the finding no size or the opposite sign to the direct pass's F raises
     FindingError. Each tested component gets {"effect", "frac", "disagree", "member_shift", "baseline_shift"}. Saves
-    and returns the updated result (ablation_top: the number of nodes tested; ablation_nonmembers_used: the
-    non-member rows counted, 0 for the member-only fallback)."""
+    and returns the updated result (ablation_top: the number of nodes tested; ablation_runs: the member runs;
+    ablation_other_runs: the member-free runs; ablation_nonmembers_used: the N rows, 0 for the fallback;
+    ablation_warning: a sentence or None)."""
     if not 1 <= top <= ABLATION_MAX_TOP:
         raise ValueError(f"top must be 1 to {ABLATION_MAX_TOP}, not {top}")
     result = load(store, eid, finding.key())
@@ -383,7 +399,9 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
     t = ds.tokens
     in_mem = np.zeros(len(t), bool)
     in_mem[mem] = True
-    in_non = np.isin(t.run, rm) & ds.generated() & ~in_mem  # the tested runs' other generated rows
+    ro = ablation_other_runs(ds, members, result)
+    runs = np.concatenate([rm, ro])
+    in_non = np.isin(t.run, runs) & ds.generated() & ~in_mem  # the other tokens: N
     n_non = int(in_non.sum())
     u_t = torch.tensor(u, dtype=torch.float32, device=rt.dev)
     rows = [{}] + [{n: (torch.from_numpy(means[n.key()]).to(rt.dev), 0.0)} for n in tested_nodes]
@@ -395,7 +413,7 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
         got["h"] = out[0] if isinstance(out, tuple) else out
 
     with rt.lock, torch.inference_mode():
-        for i, run in enumerate(rm):
+        for i, run in enumerate(runs):
             r_rows = np.flatnonzero(t.run == run)
             r_rows = r_rows[np.argsort(t.pos[r_rows], kind="stable")]
             ids = run_ids(ds, store, int(run))
@@ -414,7 +432,7 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
             sums_M += p[:, mm].sum(1)
             sums_N += p[:, nn].sum(1)
             del x, p
-            progress(i + 1, len(rm))
+            progress(i + 1, len(runs))
     proj_M = (sums_M / len(mem)).cpu().numpy()  # mean h_L . u per row: clean, then each ablated node
     proj_N = (sums_N / n_non).cpu().numpy() if n_non else None
     F_clean = float(proj_M[0] - (proj_N[0] if n_non else base_proj))
@@ -437,6 +455,7 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
                          "baseline_shift": None if e["baseline_shift"] is None else float(e["baseline_shift"][j])}
     result.pop("finding", None)
     result.update(F_clean=F_clean, ablation_top=len(tested), ablation_runs=len(rm), ablation_members_used=len(mem),
-                  ablation_nonmembers_used=n_non, ablation_skipped=[EMBEDDING])
+                  ablation_other_runs=len(ro), ablation_nonmembers_used=n_non,
+                  ablation_warning=None if n_non else NO_OTHER_TOKENS, ablation_skipped=[EMBEDDING])
     save(store, eid, finding, result)
     return {"finding": finding.to_dict(), **result}
