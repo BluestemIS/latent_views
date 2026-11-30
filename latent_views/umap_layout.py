@@ -83,29 +83,31 @@ def compute_layouts(ds, store, eid: str, progress: Callable[[int, int], None] = 
     n_layers = ds.n_points
     todo = []
     for mode in MODES:
+        _path(store, eid, mode).unlink(missing_ok=True)  # a layout is complete only once its json is back
         n = len(_points(ds, ds.layer(0), mode)["rows"]) if n_layers else 0
         todo.append((mode, n))
-    total = n_layers * sum(1 for _, n in todo if n >= MIN_POINTS)
+    modes = [m for m, n in todo if n >= MIN_POINTS]
+    total = n_layers * len(modes)
     done = 0
-    out = {}
+    out = {m: False for m, _ in todo}
+    prev: dict[str, np.ndarray] = {}
+    written: dict[str, list[np.ndarray]] = {m: [] for m in modes}
     try:
-        for mode, n in todo:
-            out[mode] = False
-            if n < MIN_POINTS or n_layers == 0:
-                continue
-            prev = None
-            written = []
-            for k in range(n_layers):
-                P = _points(ds, ds.layer(k), mode)["P"]
-                Y = np.asarray(fit(reduce(normalize(P)), "spectral" if prev is None else prev), np.float32)
-                if prev is not None:
-                    Y = procrustes(prev, Y)
+        for k in range(n_layers):  # layer-outer: each layer is read once for both modes
+            X = ds.layer(k)
+            for mode in modes:
+                P = _points(ds, X, mode)["P"]
+                p = prev.get(mode)
+                Y = np.asarray(fit(reduce(normalize(P)), "spectral" if p is None else p), np.float32)
+                if p is not None:
+                    Y = procrustes(p, Y)
                 _write_atomic(_path(store, eid, mode, k), lambda f, Y=Y: np.save(f, Y))
-                prev = Y
-                written.append(Y)
+                prev[mode] = Y
+                written[mode].append(Y)
                 done += 1
                 progress(done, total)
-            allp = np.concatenate(written).astype(np.float64)
+        for mode in modes:
+            allp = np.concatenate(written[mode]).astype(np.float64)
             center = (allp.min(0) + allp.max(0)) / 2
             scale = float(np.linalg.norm(allp - center, axis=1).max()) or 1.0
             meta = {"layers": n_layers, "center": center.tolist(), "scale": scale, "params": PARAMS,
@@ -130,7 +132,8 @@ def has_layout(store, eid: str, mode: str) -> bool:
     m = _meta(store, eid, mode)
     if m is None:
         return False
-    return m.get("layers") == store.meta(eid)["n_points"]
+    n = store.meta(eid)["n_points"]
+    return m.get("layers") == n and all(_path(store, eid, mode, k).exists() for k in range(n))
 
 
 def load_layout(store, eid: str, mode: str, k: int) -> tuple[np.ndarray, list[float], float]:

@@ -33,12 +33,13 @@ def test_compute_layouts_chains_init(synthetic_store):
     assert out == {"token": True, "run": True}
     n_pts = ds.n_points
     assert len(calls) == 2 * n_pts and seen[-1] == (2 * n_pts, 2 * n_pts)
-    assert calls[0][1] == "spectral"
+    tok, run = calls[0::2], calls[1::2]  # layer-outer: modes alternate within a layer
+    assert tok[0][1] == "spectral" and run[0][1] == "spectral"
     cache = store.cache_dir(eid)
     for k in range(1, n_pts):
-        np.testing.assert_array_equal(calls[k][1], np.load(cache / f"umap-token-L{k - 1}.npy"))
-    assert calls[n_pts][1] == "spectral"  # run mode restarts
-    assert calls[0][0][1] <= 50
+        np.testing.assert_array_equal(tok[k][1], np.load(cache / f"umap-token-L{k - 1}.npy"))
+        np.testing.assert_array_equal(run[k][1], np.load(cache / f"umap-run-L{k - 1}.npy"))
+    assert tok[0][0][1] <= 50
     Y = np.load(cache / "umap-token-L0.npy")
     assert Y.dtype == np.float32 and Y.shape[1] == 3
     assert has_ok(store, eid)
@@ -85,3 +86,39 @@ def test_available_does_not_import_cuml():
     before = "cuml" in sys.modules
     ul.available()
     assert ("cuml" in sys.modules) == before
+
+
+def test_interrupted_rerun_is_not_complete(synthetic_store):
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    ul.compute_layouts(ds, store, eid, fit=_recording_fit([]))
+    assert has_ok(store, eid)
+    good = _recording_fit([])
+    n = [0]
+
+    def failing(X, init):
+        n[0] += 1
+        if n[0] > 4:  # token layer 2 of the re-run (modes alternate per layer)
+            raise RuntimeError("boom")
+        return good(X, init)
+    import pytest
+    with pytest.raises(RuntimeError):
+        ul.compute_layouts(ds, store, eid, fit=failing)
+    assert not ul.has_layout(store, eid, "token") and not ul.has_layout(store, eid, "run")
+
+
+def test_mode_now_too_small_loses_old_layout(synthetic_store, monkeypatch):
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    ul.compute_layouts(ds, store, eid, fit=_recording_fit([]))
+    monkeypatch.setattr(ul, "MIN_POINTS", 17)  # the 16 runs are now too few
+    out = ul.compute_layouts(ds, store, eid, fit=_recording_fit([]))
+    assert out["run"] is False and not ul.has_layout(store, eid, "run")
+    assert ul.has_layout(store, eid, "token")
+
+
+def test_missing_layer_file_is_incomplete(synthetic_store):
+    store, eid, _ = synthetic_store
+    ul.compute_layouts(Dataset.open(store, eid), store, eid, fit=_recording_fit([]))
+    (store.cache_dir(eid) / "umap-token-L1.npy").unlink()
+    assert not ul.has_layout(store, eid, "token")
