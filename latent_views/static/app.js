@@ -22,14 +22,18 @@ const LABEL_COLORS = ['#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4', '#0
 
 const S = {
   info: null, experiments: [], eid: null, detail: null, runById: new Map(), labels: [],
-  layer: 0, mode: 'token', dim: 3, colorBy: 'set', hidden: new Set(),
+  layer: 0, mode: 'token', projection: 'pca', dim: 3, colorBy: 'set', hidden: new Set(),
   view: null, scores: null, selected: null, pinned: null, highlighted: [], drawn: 0, sampleNo: new Map(),
   labelsOff: new Set(), pending: null, // label names left out of "color by: label"; the experiment a job is making
   tab: 'map', marked: [], markedWhat: '', // token rows shown on the map from the Discovery tab, and what they are
   disc: { variant: 'token', k: 8 }, // the discovery result the Discovery tab and "color by: cluster" use
   drawnColors: null, // {key, rows, rgb}: the colors last drawn (test hook)
+  glides: 0, // times the map moved points from their old positions to a new layer's (test hook)
+  umapJob: null, // the experiment a UMAP layout job was started for from this page
+  positions: () => map.positions(), gliding: () => map.gliding(), // test hooks
 };
-window.__lv = S; // test hook: highlighted, layer, view, mode, dim, drawn, tab, marked, drawnColors, divergence
+let wantUmap = (() => { try { return localStorage.getItem('lv-projection') === 'umap'; } catch { return false; } })();
+window.__lv = S; // test hook: projection, glides, positions(), gliding(), highlighted, layer, view, mode, dim, drawn, tab, marked, drawnColors, divergence
 
 class ApiError extends Error {
   constructor(status, message, detail) { super(message); this.status = status; this.detail = detail; }
@@ -201,6 +205,7 @@ async function openExperiment(eid) {
     labels: [], labelsOff: new Set(), hidden: new Set(), mode: detail.spec.type === 'atlas' ? 'run' : 'token',
     marked: [], markedWhat: '' });
   S.runById = new Map(detail.runs.map((r) => [r.run, r]));
+  S.projection = wantUmap && umapUsable() ? 'umap' : 'pca';
   S.sampleNo = numberSamples(detail.runs);
   S.runStarts = detail.runs.map((r) => [r.first_row, r.run]).sort((a, b) => a[0] - b[0]);
   S.layer = Math.min(S.layer, nPoints() - 1);
@@ -222,8 +227,7 @@ async function openExperiment(eid) {
   tabs.experimentOpened();
   if (detail.meta.status !== 'done') {
     const why = detail.meta.error ? ` (${detail.meta.error})` : '';
-    map.setPoints({ coords: [], rows: [], regions: null }, [], null);
-    S.drawn = 0;
+    clearMap();
     $('#readout').replaceChildren();
     $('#curve').replaceChildren();
     $('#curve-note').textContent = '';
@@ -255,12 +259,21 @@ async function loadView() {
   viewBusy = true;
   try {
     for (;;) {
-      const seq = viewSeq, { eid, mode, layer } = S;
-      const key = `${eid}:${mode}:${layer}`;
+      const seq = viewSeq, { eid, mode, layer, projection } = S;
+      if (projection === 'umap' && !S.detail.umap?.[mode]) {  // nothing to show until the layout is computed
+        S.view = null;
+        clearMap();
+        showMessage('');
+        renderReadout();
+        renderUmap();
+        return;
+      }
+      const key = `${eid}:${mode}:${projection}:${layer}`;
       let v = views.get(key), err = null;
       if (!v) {
         try {
-          v = await api(`api/experiments/${encodeURIComponent(eid)}/view?layer=${layer}&mode=${mode}`);
+          v = await api(`api/experiments/${encodeURIComponent(eid)}/view?layer=${layer}&mode=${mode}`
+            + (projection === 'umap' ? '&projection=umap' : ''));
           v.eid = eid;
           prepare(v);
           // not cached: a view requested before a labels change embeds the old label scores, and one served while
@@ -271,18 +284,18 @@ async function loadView() {
           }
         } catch (e) { err = e; }
       }
-      if (seq !== viewSeq || eid !== S.eid || mode !== S.mode || layer !== S.layer) {
+      if (seq !== viewSeq || eid !== S.eid || mode !== S.mode || layer !== S.layer || projection !== S.projection) {
         if (S.detail?.meta.status !== 'done') return;  // the experiment now shown has no map
         continue;  // S moved on while this was loading: fetch what it asks for now
       }
       if (err) {
         viewFailed = true;
         // a refetch of the view shown (after a label save) keeps its points: only its label scores are missing
-        const shown = S.view && S.view.eid === eid && S.view.mode === mode && S.view.layer === layer;
+        const shown = S.view && S.view.eid === eid && S.view.mode === mode && S.view.layer === layer
+          && (S.view.projection ?? 'pca') === projection;
         if (!shown) {
           S.view = null;
-          map.setPoints({ coords: [], rows: [], regions: null }, [], null);
-          S.drawn = 0;
+          clearMap();
         }
         showMessage(err.message);
       } else {
@@ -300,14 +313,28 @@ async function loadView() {
   }
 }
 
+function clearMap() {
+  map.setPoints({ coords: [], rows: [], regions: null }, [], null);
+  S.drawn = 0;
+  lastDraw = null;
+}
+
+// the map's last drawn view: the points glide only when the next one has the same rows (same experiment, mode and
+// projection), at another layer
+let lastDraw = null;
+
 function prepare(v) {
+  v.index = new Map(v.rows.map((r, i) => [r, i]));
+  if (v.projection === 'umap') {  // the layout's own center and radius, shared by every layer of the experiment
+    v.scale = 1 / v.scale;
+    return;
+  }
   const c = v.coords, n = v.rows.length, center = [0, 0, 0];
   for (let i = 0; i < n; i++) for (let j = 0; j < 3; j++) center[j] += c[3 * i + j] / n;
   let m = 0;
   for (let i = 0; i < n; i++) for (let j = 0; j < 3; j++) m = Math.max(m, Math.abs(c[3 * i + j] - center[j]));
   v.center = center;
   v.scale = m > 0 ? 1 / m : 1;
-  v.index = new Map(v.rows.map((r, i) => [r, i]));
 }
 
 // per point r g b in 0..1
@@ -381,8 +408,12 @@ function draw() {
     }
   }
   const colors = pointColors(v, keep), rows = keep.map((i) => v.rows[i]);
-  map.setPoints({ coords, rows, regions, center: v.center, scale: v.scale },
-    colors, S.mode === 'token' ? keep.map((i) => v.runs[i]) : null);
+  const kind = `${S.eid}:${S.mode}:${v.projection ?? 'pca'}`;
+  const glide = lastDraw !== null && lastDraw.kind === kind && lastDraw.layer !== v.layer;
+  const glided = map.setPoints({ coords, rows, regions, center: v.center, scale: v.scale },
+    colors, S.mode === 'token' ? keep.map((i) => v.runs[i]) : null, { glide });
+  if (glided) S.glides++;
+  lastDraw = { kind, layer: v.layer };
   S.drawn = keep.length;
   const key = S.colorBy === 'cluster' ? `cluster:${S.disc.variant}:${S.disc.k}:${v.layer}` : S.colorBy;
   const ready = S.colorBy !== 'cluster' || tabs.clusterColors();
@@ -475,7 +506,8 @@ function renderReadout() {
 
   const head = el('div', 'ro-head');
   const pct = v ? `${Math.round(100 * v.var_ratio.slice(0, S.dim).reduce((a, b) => a + (b ?? 0), 0))}%` : '…';
-  head.append(el('b', null, layerName(S.layer)), ` · PC1–${S.dim} explain ${pct}`);
+  head.append(el('b', null, layerName(S.layer)),
+    v?.projection === 'umap' ? ' · UMAP layout' : ` · PC1–${S.dim} explain ${pct}`);
   if (entries.length > 1) {
     const t = el('button', 'link ro-toggle', open ? 'fold' : `all ${entries.length}`);
     t.type = 'button';
@@ -587,11 +619,88 @@ function drawCurve() {
   for (const [n, color] of series) line(per.map((sc) => sc?.[n]?.acc ?? null), 'acc', color);
 }
 
+// ---- UMAP -------------------------------------------------------------------------------------------------------
+
+let umapSeen = false, umapIdle = 0, umapErr = ''; // the layout job started here: seen running, idle polls since
+const UMAP_MIN = 16; // points a mode needs for a layout (as the server's)
+const UMAP_INSTALL = 'UMAP needs the umap extra: uv sync --extra umap';
+
+// UMAP can be shown when cuML is installed or the experiment already has a layout
+const umapUsable = () => Boolean(S.info?.umap || (S.detail && Object.values(S.detail.umap || {}).some(Boolean)));
+
+// points the mode has, from the experiment's runs (generated tokens only)
+function modePoints() {
+  const runs = S.detail?.runs || [];
+  return S.mode === 'run' ? runs.length : runs.reduce((n, r) => n + r.n_generated, 0);
+}
+
+function renderUmap() {
+  const usable = umapUsable(), on = S.projection === 'umap';
+  const btn = $('#proj-umap');
+  $('#proj-pca').setAttribute('aria-pressed', String(!on));
+  btn.setAttribute('aria-pressed', String(on));
+  btn.disabled = !usable;
+  btn.title = usable ? 'UMAP: neighbours are real' : UMAP_INSTALL;
+  const done = S.detail?.meta.status === 'done';
+  const missing = on && done && !S.detail.umap?.[S.mode];
+  const few = missing && modePoints() < UMAP_MIN;
+  const running = missing && S.umapJob === S.eid;
+  const msg = $('#umap-msg'), compute = $('#umap-compute');
+  msg.hidden = !(few || running || (umapErr && missing));
+  msg.textContent = few ? `This mode has ${modePoints()} points: too few points for UMAP (it needs ${UMAP_MIN}).`
+    : running ? 'Computing the UMAP layout…' : umapErr;
+  compute.hidden = !missing || few;
+  compute.disabled = running || jobBusy;
+  $('#umap-note').hidden = !(on && done && S.detail.umap?.[S.mode]);
+}
+
+function setProjection(p) {
+  if (S.projection === p) return;
+  wantUmap = p === 'umap';
+  try { localStorage.setItem('lv-projection', p); } catch { /* private window: per page load only */ }
+  S.projection = p;
+  S.highlighted = [];
+  umapErr = '';
+  renderUmap();
+  if (S.detail?.meta.status === 'done') loadView();
+}
+$('#proj-pca').addEventListener('click', () => setProjection('pca'));
+$('#proj-umap').addEventListener('click', () => { if (umapUsable()) setProjection('umap'); });
+$('#umap-compute').addEventListener('click', async () => {
+  umapErr = '';
+  $('#umap-compute').disabled = true;
+  try {
+    await api(`api/experiments/${encodeURIComponent(S.eid)}/umap`, { method: 'POST' });
+    S.umapJob = S.eid;
+    pollJob();
+  } catch (e) {
+    umapErr = e.message;
+  } finally {
+    renderUmap();
+  }
+});
+
+// a UMAP layout job ended: the experiment now shown has its layouts
+async function umapJobEnded(eid) {
+  S.umapJob = null;
+  umapSeen = false;
+  umapIdle = 0;
+  if (eid === S.eid) {
+    try {
+      const detail = await api(`api/experiments/${encodeURIComponent(eid)}`);
+      if (eid === S.eid) { S.detail.umap = detail.umap; for (const k of [...views.keys()]) if (k.includes(':umap:')) views.delete(k); }
+    } catch { /* the next poll tries again */ }
+  }
+  renderUmap();
+  if (eid === S.eid && S.detail?.meta.status === 'done') loadView();
+}
+
 // ---- left panel -------------------------------------------------------------------------------------------------
 
 function renderControls() {
   for (const m of ['token', 'run']) $(`#mode-${m}`).setAttribute('aria-pressed', String(S.mode === m));
   for (const d of [2, 3]) $(`#dim-${d}`).setAttribute('aria-pressed', String(S.dim === d));
+  renderUmap();
   const pos = $('#color-by option[value=position]');
   pos.disabled = S.mode === 'run';
   if (S.mode === 'run' && S.colorBy === 'position') S.colorBy = 'set';
@@ -1047,6 +1156,10 @@ async function pollOnce() {
   const busy = Boolean(s.stage);
   jobBusy = busy;
   renderReplay();
+  renderUmap();
+  if (S.umapJob && busy) { umapSeen = true; umapIdle = 0; }
+  // ended: seen running and now idle (or idle for 3 polls: it failed before the first poll saw it)
+  else if (S.umapJob && !busy && (umapSeen || ++umapIdle >= 3)) await umapJobEnded(S.umapJob);
   if ((busy ? s.eid : null) !== jobEid) {
     jobEid = busy ? s.eid : null;
     if ($('#exp-dialog').open) renderExpRows();

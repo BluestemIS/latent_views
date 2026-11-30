@@ -26,10 +26,14 @@ function cssColor(el, name) {
 // Shift-drag draws a lasso, as does any drag (mouse, finger or pen) while lasso mode is on: on release, onLasso gets
 // the rows of the points inside the polygon (as projected now).
 // createMap(el, {onHover(row, {x, y}), onClick(row), onLasso(rows)}) ->
-//   {setPoints(view, colors, runsOf), setDim(2|3), highlight(rows), resize(), reset(), setLassoMode(on)}
+//   {setPoints(view, colors, runsOf, {glide}) -> whether a glide started, setDim(2|3), highlight(rows), resize(),
+//    reset(), setLassoMode(on), positions(), gliding()}
 // view: {coords (x y z per point), rows (one per point), regions ({set: {centroid, nearest}} or null),
 //        center ([3]) and scale (normalisation shared by every filtering of one view; computed when absent)}
 // colors: r g b (0..1) per point. runsOf: run id per point (consecutive points of one run are joined), or null.
+// glide: the points move from where they are to the new view's positions over GLIDE_MS (only when the points' rows
+// are the same list as the ones shown, and not under prefers-reduced-motion: reduce); otherwise they are placed.
+const GLIDE_MS = 300;
 export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso = () => {} } = {}) {
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(window.devicePixelRatio || 1);
@@ -65,9 +69,13 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
   const linksGeo = new THREE.BufferGeometry();
   const links = new THREE.LineSegments(linksGeo,
     new THREE.LineBasicMaterial({ color: cssColor(el, '--muted'), transparent: true, opacity: 0.3, depthWrite: false }));
+  points.frustumCulled = false; // positions move while gliding
+  lines.frustumCulled = false;
   scene.add(lines, points, links, hl);
 
   let dim = 3, pos = new Float32Array(0), rows = [], index = new Map(), lit = [], centroids = [];
+  let segAt = []; // index of the point ending each line segment, to follow the points while they glide
+  let glideRun = null; // {from, to, t0} while points glide
   let raw = null; // the view as last given, kept to rebuild positions when the dimension changes
 
   const camera = () => (dim === 3 ? persp : ortho);
@@ -110,9 +118,10 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
     return { center, scale };
   }
 
-  function build() {
+  function build(glide = false) {
     const { view, runsOf } = raw;
     const { center, scale } = normalise(view);
+    const prevPos = pos, prevRows = rows;
     const n = view.rows.length;
     const colors = new Float32Array(3 * n), tmp = new THREE.Color();
     for (let i = 0; i < n; i++) {  // sRGB in, linear for the renderer
@@ -125,23 +134,24 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
       pos[3 * i + 1] = (view.coords[3 * i + 1] - center[1]) * scale;
       pos[3 * i + 2] = dim === 3 ? (view.coords[3 * i + 2] - center[2]) * scale : 0;
     }
+    glideRun = null;
+    const sameRows = glide && prevPos.length === pos.length && prevRows.length === view.rows.length
+      && prevRows.every((r, i) => r === view.rows[i]);
+    let target = null;
+    if (sameRows && !reducedMotion()) { target = pos; pos = Float32Array.from(prevPos); }
     pointsGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     pointsGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     pointsGeo.computeBoundingSphere();
     pointsMat.size = n > 20000 ? 3 : n > 2000 ? 4 : runsOf ? 6 : 8;
 
-    let segs = 0;
-    if (runsOf) for (let i = 1; i < n; i++) if (runsOf[i] === runsOf[i - 1]) segs++;
+    segAt = [];
+    if (runsOf) for (let i = 1; i < n; i++) if (runsOf[i] === runsOf[i - 1]) segAt.push(i);
+    const segs = segAt.length;
     const lp = new Float32Array(6 * segs), lc = new Float32Array(6 * segs);
-    if (runsOf) {
-      let s = 0;
-      for (let i = 1; i < n; i++) {
-        if (runsOf[i] !== runsOf[i - 1]) continue;
-        lp.set(pos.subarray(3 * (i - 1), 3 * i + 3), 6 * s);
-        lc.set(colors.subarray(3 * (i - 1), 3 * i + 3), 6 * s);
-        s++;
-      }
-    }
+    segAt.forEach((i, s) => {
+      lp.set(pos.subarray(3 * (i - 1), 3 * i + 3), 6 * s);
+      lc.set(colors.subarray(3 * (i - 1), 3 * i + 3), 6 * s);
+    });
     linesGeo.setAttribute('position', new THREE.BufferAttribute(lp, 3));
     linesGeo.setAttribute('color', new THREE.BufferAttribute(lc, 3));
     linesGeo.computeBoundingSphere();
@@ -177,12 +187,36 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
     index = new Map();
     for (let i = 0; i < n; i++) index.set(rows[i], i);
     highlight(lit);
+    if (target) startGlide(prevPos, target);
+    return Boolean(target);
   }
 
-  function setPoints(view, colors, runsOf) {
+  const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const ease = (t) => t * t * (3 - 2 * t);
+
+  function startGlide(from, to) {
+    glideRun = { from, to, t0: performance.now() };
+    requestAnimationFrame(glideStep);
+  }
+  function glideStep(now) {
+    const g = glideRun;
+    if (!g) return;
+    const t = Math.min(1, (now - g.t0) / GLIDE_MS), e = ease(t);
+    for (let i = 0; i < pos.length; i++) pos[i] = t >= 1 ? g.to[i] : g.from[i] + (g.to[i] - g.from[i]) * e;
+    pointsGeo.attributes.position.needsUpdate = true;
+    const lp = linesGeo.attributes.position;
+    segAt.forEach((i, s) => lp.array.set(pos.subarray(3 * (i - 1), 3 * i + 3), 6 * s));
+    lp.needsUpdate = true;
+    if (t >= 1) glideRun = null;
+    highlight(lit);
+    if (glideRun) requestAnimationFrame(glideStep);
+  }
+
+  function setPoints(view, colors, runsOf, { glide = false } = {}) {
     raw = { view, colors, runsOf };
-    build();
+    const glided = build(glide);
     render();
+    return glided;
   }
 
   function highlight(rs) {
@@ -350,5 +384,6 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
     el.classList.toggle('lassoing', lassoMode);
   }
 
-  return { setPoints, setDim, highlight, resize, reset, setLassoMode };
+  return { setPoints, setDim, highlight, resize, reset, setLassoMode, positions: () => Array.from(pos),
+    gliding: () => glideRun !== null };
 }

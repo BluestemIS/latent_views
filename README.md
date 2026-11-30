@@ -109,6 +109,30 @@ experiment on the same model in the same data directory.
 - **Similarity:** which findings point the same way at the selected layer, within the experiment or against a second
   one on the same model. See [Similarity](#similarity).
 
+## UMAP map
+
+The map's **PCA / UMAP** switch lays the same points out with UMAP, which keeps neighbours together instead of
+distances. It needs NVIDIA RAPIDS cuML, an optional extra that comes from NVIDIA's package index and is a few GB:
+
+    uv sync --extra umap
+
+Without it the UMAP button is disabled (its tooltip says so); an experiment whose layouts were computed elsewhere
+can still show them. Layouts are computed automatically at the end of a capture or replay when cuML is installed.
+For an older experiment, choose UMAP and press **Compute UMAP layout** (a job with progress). A mode with fewer than
+16 points (a handful of runs in run mode, say) has no layout and says "too few points for UMAP".
+
+**Positions carry over from layer to layer.** Each layer is fitted starting from the previous layer's layout, then
+rotated and scaled onto it (Procrustes), and one center and scale cover every layer, so a point that does not move in
+the model does not move on the map. Fitted independently, layers do not line up: on the measured experiment the
+previous layer's positions explained R² 0.21 of the next layer's, against 0.95 when chained. Moving the layer slider
+glides the points from their old positions to the new ones (about 300 ms; PCA glides too; none with the browser's
+reduced-motion setting). Computing every layer takes about 0.4 s per layer at 75k points on an RTX 5070 Ti.
+
+The page shows this note under the map while UMAP is on:
+
+> UMAP keeps neighbours, not distances: the space between groups means nothing. Positions carry over from layer to
+> layer, so movement is change.
+
 ## Reading the map honestly
 
 The map is a picture of a 2048-dimensional space in 2 or 3 dimensions. It can show separation that isn't there and

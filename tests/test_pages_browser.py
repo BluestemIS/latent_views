@@ -1359,3 +1359,162 @@ def test_models_tab(browser, app_with_discovery, make_experiment):
         pg.wait_for_function("document.getElementById('mod-status').textContent.includes('no longer available')")
         assert pg.locator("#mod-list li").count() == 0 and pg.locator("#mod-strip button").count() == 0
     check(browser, app, act, allow=("status of 400",))
+
+
+# ---- UMAP map ---------------------------------------------------------------------------------------------------
+
+UMAP_NOTE = ("UMAP keeps neighbours, not distances: the space between groups means nothing. "
+             "Positions carry over from layer to layer, so movement is change.")
+UMAP_INSTALL = "UMAP needs the umap extra: uv sync --extra umap"
+
+
+@pytest.fixture
+def fake_umap(monkeypatch):
+    """cuML stand-in: the first three of the 50 reduced columns (as in test_server.py)."""
+    import numpy as np
+    from latent_views import umap_layout
+    monkeypatch.setattr(umap_layout, "_fit", lambda X, init: np.asarray(X[:, :3], np.float32))
+    monkeypatch.setattr(umap_layout, "_free_gpu_pools", lambda: None)
+    monkeypatch.setattr(umap_layout, "available", lambda: True)
+    return umap_layout
+
+
+def drop_layouts(store, eid):
+    for f in store.cache_dir(eid).glob("umap-*"):
+        f.unlink()
+
+
+def make_layouts(store, eid):
+    from latent_views import umap_layout
+    from latent_views.dataset import Dataset
+    umap_layout.compute_layouts(Dataset.open(store, eid), store, eid)
+
+
+def umap_shown(pg, layer=None):
+    cond = "window.__lv.view && window.__lv.view.projection === 'umap' && window.__lv.projection === 'umap'"
+    if layer is not None:
+        cond += f" && window.__lv.view.layer === {layer} && window.__lv.layer === {layer}"
+    pg.wait_for_function(cond)
+
+
+def test_umap_switch(browser, synthetic_store, fake_umap):
+    store, eid, _ = synthetic_store
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        drop_layouts(store, eid)
+        pg.goto(url)
+        pg.evaluate("localStorage.removeItem('lv-projection')")
+        pg.reload()
+        view_shown(pg)
+        assert pg.get_attribute("#proj-pca", "aria-pressed") == "true"
+        assert pg.evaluate("window.__lv.projection") == "pca"
+        assert pg.is_enabled("#proj-umap") and pg.is_hidden("#umap-compute") and pg.is_hidden("#umap-note")
+        pg.click("#proj-umap")
+        pg.wait_for_selector("#umap-compute", state="visible")
+        assert pg.inner_text("#umap-compute") == "Compute UMAP layout"
+        assert pg.evaluate("window.__lv.view") is None
+        pg.click("#umap-compute")
+        umap_shown(pg)
+        assert pg.is_hidden("#umap-compute")
+        assert pg.inner_text("#umap-note") == UMAP_NOTE
+        assert pg.get_attribute("#proj-umap", "aria-pressed") == "true"
+        assert pg.evaluate("window.__lv.view.rows.length") == 96
+        pg.click("#mode-run")  # the layouts of both modes were made by the one job
+        pg.wait_for_function("window.__lv.view && window.__lv.view.mode === 'run' && "
+                             "window.__lv.view.projection === 'umap'")
+        pg.reload()  # the choice is remembered
+        pg.wait_for_selector("#map canvas")
+        umap_shown(pg)
+        assert pg.evaluate("localStorage.getItem('lv-projection')") == "umap"
+        pg.click("#proj-pca")
+        pg.wait_for_function("window.__lv.view && !window.__lv.view.projection && window.__lv.projection === 'pca'")
+        assert pg.is_hidden("#umap-note")
+        assert pg.evaluate("localStorage.getItem('lv-projection')") == "pca"
+    check(browser, app, act)
+
+
+def test_umap_disabled_without_cuml(browser, synthetic_store):
+    store, eid, _ = synthetic_store  # conftest: cuML unavailable
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.evaluate("localStorage.setItem('lv-projection', 'umap')")  # a remembered choice cannot be honored
+        pg.reload()
+        view_shown(pg)
+        assert pg.is_disabled("#proj-umap")
+        assert pg.get_attribute("#proj-umap", "title") == UMAP_INSTALL
+        assert pg.evaluate("window.__lv.projection") == "pca"
+        assert pg.get_attribute("#proj-pca", "aria-pressed") == "true"
+    check(browser, app, act)
+
+
+def test_glide_between_layers(browser, synthetic_store, make_experiment, fake_umap):
+    store, eid, _ = synthetic_store
+    other, _ = make_experiment(store, name="other", seed=5)
+    make_layouts(store, eid)
+    make_layouts(store, other)
+    app = server.make_app(stub_rt(), store)
+    glides = "window.__lv.glides"
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.evaluate("localStorage.setItem('lv-projection', 'umap')")
+        pg.reload()
+        pg.select_option("#experiment", eid)
+        umap_shown(pg, 0)
+        pg.emulate_media(reduced_motion="no-preference")
+        assert pg.evaluate(glides) == 0  # placing a first view is not a glide
+        set_layer(pg, 1)
+        umap_shown(pg, 1)
+        assert pg.evaluate(glides) == 1
+        pg.wait_for_function("!window.__lv.gliding()")
+        got = pg.evaluate("""() => { const v = window.__lv.view, p = window.__lv.positions();
+            return [0, 7, 40].map((i) => [0, 1, 2].map((j) =>
+              [p[3 * i + j], (v.coords[3 * i + j] - v.center[j]) * v.scale])); }""")
+        for pairs in got:
+            for a, b in pairs:
+                assert abs(a - b) < 1e-4, got  # settled on the new layer's positions
+        pg.click("#mode-run")
+        pg.wait_for_function("window.__lv.view && window.__lv.view.mode === 'run'")
+        assert pg.evaluate(glides) == 1  # another mode: other rows, placed directly
+        pg.click("#proj-pca")
+        pg.wait_for_function("window.__lv.view && !window.__lv.view.projection && window.__lv.view.mode === 'run'")
+        assert pg.evaluate(glides) == 1  # a projection switch is not a layer move
+        set_layer(pg, 2)
+        pg.wait_for_function("window.__lv.view.layer === 2")
+        assert pg.evaluate(glides) == 2  # PCA glides too
+        pg.select_option("#experiment", other)
+        pg.wait_for_function(f"window.__lv.eid === '{other}' && window.__lv.view && window.__lv.view.layer === 2")
+        assert pg.evaluate(glides) == 2  # another experiment
+        pg.emulate_media(reduced_motion="reduce")
+        set_layer(pg, 3)
+        pg.wait_for_function("window.__lv.view.layer === 3")
+        assert pg.evaluate(glides) == 2  # reduced motion: no glide
+        pg.emulate_media(reduced_motion="no-preference")
+    check(browser, app, act)
+
+
+def test_umap_too_few_runs(browser, make_experiment, tmp_path, fake_umap):
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    small, _ = make_experiment(store, name="small", samples=2, sets={"A": ["q0"], "B": ["q0"]})  # 4 runs, 24 tokens
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        drop_layouts(store, small)
+        pg.goto(url)
+        pg.evaluate("localStorage.setItem('lv-projection', 'umap')")
+        pg.reload()
+        pg.select_option("#experiment", small)
+        pg.wait_for_selector("#umap-compute", state="visible")  # 24 tokens are enough
+        pg.click("#umap-compute")
+        umap_shown(pg)
+        pg.click("#mode-run")
+        pg.wait_for_function("document.getElementById('umap-msg').textContent.includes('too few points for UMAP')")
+        assert pg.is_hidden("#umap-compute") and pg.evaluate("window.__lv.view") is None
+        pg.click("#mode-token")
+        umap_shown(pg)
+        assert pg.is_hidden("#umap-msg")
+    check(browser, app, act)

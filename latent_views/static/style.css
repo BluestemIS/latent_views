@@ -412,3 +412,6 @@ b.src-key { font: 700 0.85rem var(--mono); }
 .verdict-readable { border-style: dashed; border-color: var(--s2); }
 .mod-passage { display: block; font: 0.8rem var(--mono); white-space: pre-wrap; }
 #mod-notes li { padding: 1px 0; }
+
+#umap-compute { margin: 0 0 6px; }
+#umap-msg, #umap-note { margin: 0 0 8px; }

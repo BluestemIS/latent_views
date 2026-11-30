@@ -37,10 +37,17 @@
       <button id="mode-token" type="button" aria-pressed="true" title="One point per generated token">token</button>
       <button id="mode-run" type="button" aria-pressed="false" title="One point per run: the mean of its generated tokens">run</button>
     </div>
+    <div class="seg" role="group" aria-label="Projection">
+      <button id="proj-pca" type="button" aria-pressed="true" title="Principal components: distances are real">PCA</button>
+      <button id="proj-umap" type="button" aria-pressed="false" title="UMAP: neighbours are real">UMAP</button>
+    </div>
     <div class="seg" role="group" aria-label="Map dimensions">
       <button id="dim-2" type="button" aria-pressed="false" title="PC1 × PC2: pan and zoom">2D</button>
       <button id="dim-3" type="button" aria-pressed="true" title="PC1–3: drag to rotate">3D</button>
     </div>
+    <p id="umap-msg" class="muted small" aria-live="polite" hidden></p>
+    <button id="umap-compute" type="button" hidden>Compute UMAP layout</button>
+    <p id="umap-note" class="muted small" hidden>UMAP keeps neighbours, not distances: the space between groups means nothing. Positions carry over from layer to layer, so movement is change.</p>
     <h3>Labels</h3>
     <ul id="labels" class="plain"></ul>
     <p class="muted small">Select generated text, or shift-drag around points on the map, to label them.
