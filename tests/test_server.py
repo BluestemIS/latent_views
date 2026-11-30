@@ -1158,3 +1158,73 @@ def test_comparison_cache_follows_discovery(setup):
     path.write_text(json.dumps(doc))
     b = client.get(f"/api/experiments/{eid}/comparison", params=p).json()
     assert b != a and all(c["verdict"] != "has" for c in b["clusters"]) and all(s["has"] == 0 for s in b["strip"])
+
+
+def test_delete_allowed_when_owner_pid_was_reused(setup, make_experiment):
+    import socket
+    import subprocess
+    client, store, _ = setup
+    other, _ = make_experiment(store, name="stale", seed=5)
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        store._update_meta(other, status="running", owner=dict(pid=proc.pid, host=socket.gethostname(), started="t",
+                                                               boot_id="x", proc_start="1"))
+        assert client.delete(f"/api/experiments/{other}").status_code == 200
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
+def test_delete_refuses_foreign_host_owner_with_our_pid_number(setup, make_experiment):
+    import os
+    client, store, _ = setup
+    other, _ = make_experiment(store, name="far", seed=5)
+    store._update_meta(other, status="running", owner=dict(pid=os.getpid(), host="elsewhere.invalid", started="t"))
+    r = client.delete(f"/api/experiments/{other}")
+    assert r.status_code == 409 and "another server" in r.json()["detail"]
+
+
+def test_comparison_single_flight(setup, monkeypatch):
+    from latent_views import comparison
+    client, store, eid = setup
+    rep = comparison_pair(store, eid)
+    calls, gate, entered = [], threading.Event(), threading.Event()
+    real = comparison.compare_clusters
+
+    def counting(*a, **k):
+        calls.append(1)
+        entered.set()
+        gate.wait(10)
+        return real(*a, **k)
+    monkeypatch.setattr(comparison, "compare_clusters", counting)
+    got = []
+    params = {"replay": rep, "layer": 2}
+    ts = [threading.Thread(target=lambda: got.append(client.get(f"/api/experiments/{eid}/comparison", params=params)))
+          for _ in range(2)]
+    ts[0].start()
+    assert entered.wait(10)
+    ts[1].start()
+    time.sleep(0.3)  # the second request waits for the first
+    gate.set()
+    for t in ts:
+        t.join(10)
+    assert len(calls) == 1 and [r.status_code for r in got] == [200, 200] and got[0].json() == got[1].json()
+
+
+def test_comparison_single_flight_clears_after_failure(setup, monkeypatch):
+    from latent_views import comparison
+    client, store, eid = setup
+    rep = comparison_pair(store, eid)
+    real = comparison.compare_clusters
+    boom = [True]
+
+    def flaky(*a, **k):
+        if boom[0]:
+            raise RuntimeError("boom")
+        return real(*a, **k)
+    monkeypatch.setattr(comparison, "compare_clusters", flaky)
+    app_client = TestClient(client.app, raise_server_exceptions=False)
+    params = {"replay": rep, "layer": 2}
+    assert app_client.get(f"/api/experiments/{eid}/comparison", params=params).status_code == 500
+    boom[0] = False
+    assert app_client.get(f"/api/experiments/{eid}/comparison", params=params).status_code == 200

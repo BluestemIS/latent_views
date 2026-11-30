@@ -6,8 +6,8 @@
 // show(tabName), setLayer(k), setMarked(rows, text).
 
 const $ = (s) => document.querySelector(s);
-const NOTE = 'Both models read exactly the same text: the larger model\'s own answers. A cluster with no counterpart ' +
-  'is something the smaller model does not group, even when given the same words.';
+const note = (source, replay) => `Both models read exactly the same text: ${source}'s own answers. A cluster with no ` +
+  `counterpart is something ${replay} does not group, even when given the same words.`;
 const LAYER0 = 'Pick a layer above 0.';
 const VERDICT = { new: 'new', readable: 'readable, not clustered', has: 'has it too', unscored: 'not scored' };
 const VERDICT_HELP = {
@@ -31,7 +31,6 @@ export function createModels(ctx) {
   const R = { status: 'idle', msg: '', data: null, replays: [], replay: '' };
   let seq = 0, repSeq = 0, layerTimer = null;
 
-  $('#mod-note').textContent = NOTE;
 
   const modelName = () => R.replays.find((r) => r.id === R.replay)?.model ?? R.data?.replay_model ?? 'the other model';
 
@@ -46,7 +45,10 @@ export function createModels(ctx) {
     } catch { return false; }
     if (my !== repSeq || eid !== S.eid) return false;
     R.replays = list.filter((r) => r.status === 'done');
-    if (!R.replays.some((r) => r.id === R.replay)) R.replay = R.replays[0]?.id ?? '';
+    if (!R.replays.some((r) => r.id === R.replay)) {
+      R.replay = R.replays[0]?.id ?? '';
+      R.data = null; // the replay these results came from is gone
+    }
     renderPicker();
     $('#tab-models').hidden = !R.replays.length;
     return true;
@@ -63,6 +65,7 @@ export function createModels(ctx) {
     sel.value = R.replay;
     sel.hidden = R.replays.length < 2;
     $('#mod-title').textContent = R.replay ? `Compared with ${modelName()} reading the same text` : '';
+    $('#mod-note').textContent = R.replay ? note(S.detail?.spec?.model ?? 'the source model', modelName()) : '';
   }
 
   $('#mod-replay').addEventListener('change', (e) => {
@@ -100,7 +103,12 @@ export function createModels(ctx) {
 
   async function fetchNow() {
     const eid = S.eid, my = ++seq, layer = S.layer, replay = R.replay;
-    if (!eid || !replay) return;
+    if (!eid) return;
+    if (!replay) { // the selected replay disappeared (deleted, or no longer done): no stale results
+      Object.assign(R, { status: 'error', data: null, msg: 'The replay to compare with is no longer available.' });
+      render();
+      return;
+    }
     if (layer < 1) {
       Object.assign(R, { status: 'layer0', data: null, msg: LAYER0 });
       render();
@@ -159,7 +167,7 @@ export function createModels(ctx) {
   function readText(c) {
     const r = c.readable;
     if (!r) return null; // a cluster the other model has: only the match is shown
-    if (r.acc == null) return r.reason ?? 'not scored';
+    if (r.acc == null || c.verdict === 'unscored') return c.reason ?? r.reason ?? 'not scored';
     const at = `L${r.layer}, ${r.acc.toFixed(2)} held out (control ${r.control.toFixed(2)})`;
     return c.verdict === 'readable' ? `readable at ${at}` : `not readable: best at ${at}`;
   }
@@ -202,6 +210,11 @@ export function createModels(ctx) {
     li.append(line('best match', el('span', 'mod-match', matchText(c))));
     const rt = readText(c);
     if (rt) li.append(line('readability', el('span', 'mod-read', rt)));
+    const sr = c.source_readable;
+    if (sr && sr.acc != null) {
+      li.append(line('source model', el('span', 'mod-src',
+        `reads it at L${sr.layer}, ${sr.acc.toFixed(2)} held out (control ${sr.control.toFixed(2)})`)));
+    }
     const acts = el('div', 'c-acts');
     const btn = el('button', 'secondary mini', 'Show on map');
     btn.type = 'button';

@@ -231,3 +231,43 @@ def test_mark_interrupted_leaves_live_foreign_owner(tmp_path):
     assert st.live_owner(live) is None
     assert st.mark_interrupted() == [live]
     assert st.meta(live)["status"] == "interrupted" and st.meta(other_host)["status"] == "running"
+
+
+def test_create_records_boot_id_and_process_start(tmp_path):
+    o = Store(tmp_path).meta(Store(tmp_path).create(_spec(), 2, 4))["owner"]
+    assert o["boot_id"] and o["proc_start"]
+
+
+@pytest.mark.parametrize("field", ["proc_start", "boot_id"])
+def test_reused_pid_is_not_a_live_owner(tmp_path, field):
+    import socket
+    import subprocess
+    from latent_views.store import _boot_id, _proc_start
+    st = Store(tmp_path)
+    eid = st.create(_spec(), 2, 4)
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        o = dict(pid=proc.pid, host=socket.gethostname(), started="t", boot_id=_boot_id(),
+                 proc_start=_proc_start(proc.pid))
+        st._update_meta(eid, owner=o)
+        assert st.live_owner(eid) == o and st.mark_interrupted() == []  # the real process: alive
+        st._update_meta(eid, owner={**o, field: "something else"})  # the pid now belongs to another process
+        assert st.live_owner(eid) is None
+        assert st.mark_interrupted() == [eid] and st.meta(eid)["status"] == "interrupted"
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
+def test_owner_without_start_records_falls_back_to_the_pid(tmp_path):
+    import socket
+    import subprocess
+    st = Store(tmp_path)
+    eid = st.create(_spec(), 2, 4)
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        st._update_meta(eid, owner=dict(pid=proc.pid, host=socket.gethostname(), started="t"))
+        assert st.live_owner(eid) is not None
+    finally:
+        proc.terminate()
+        proc.wait()

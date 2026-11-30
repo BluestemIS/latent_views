@@ -786,6 +786,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
 
     comparison_cache: OrderedDict = OrderedDict()
     COMPARISON_CACHE_MAX = 16
+    comparison_flights: dict = {}  # cache key -> Event set when the request computing it ends
 
     @app.get("/api/experiments/{eid}/comparison")
     def get_comparison(eid: str, replay: str, layer: int, variant: str = "token", k: int = 8):
@@ -812,35 +813,50 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             if not paths[e].is_file():
                 raise HTTPException(400, f"The {role} experiment '{e}' has no discovery for {variant}, k {k}; run "
                                          "discovery there first.")
-        ds_rep = dataset(replay)
+        ds_rep, ds_src = dataset(replay), dataset(eid)
         key = (eid, replay, layer, variant, k)
-        sig = tuple(p.stat().st_mtime_ns for p in paths.values())
-        with state:
-            hit = comparison_cache.get(key)
-        if hit is not None and hit[0] == sig:
-            return hit[1]
+        while True:  # single flight: identical cold requests share one compute
+            sig = tuple(p.stat().st_mtime_ns for p in paths.values())
+            with state:
+                hit = comparison_cache.get(key)
+                if hit is not None and hit[0] == sig:
+                    return hit[1]
+                flight = comparison_flights.get(key)
+                leader = flight is None
+                if leader:
+                    comparison_flights[key] = flight = threading.Event()
+            if leader:
+                break
+            flight.wait()  # the leader is done (or failed): look at the cache again
 
         def with_members(e: str) -> dict:
             doc, members = discovery_doc(e, variant, k)
             return {"layers": [[{**c, "members": members[l][str(c["id"])]} for c in cs]
                                for l, cs in enumerate(doc["layers"])]}
         try:
-            out = comparison.compare_clusters(with_members(eid), with_members(replay), ds_rep, layer)
-        except (KeyError, IndexError) as e:
-            raise HTTPException(409, f"The discovery files of '{eid}' and '{replay}' do not match their layers ({e}).")
-        notes = ["The strip counts clusters by best match only; the list also tests whether the other model can "
-                 "read each cluster apart.",
-                 "Readability uses a difference-of-means probe held out by prompt, which is more conservative than "
-                 "the map's score."]
-        if not out["clusters"]:
-            notes.append("This layer has no stable clusters in the source experiment.")
-        doc = jsonable({"replay": replay, "replay_model": rspec.model, "layer": layer, **out, "notes": notes})
-        with state:
-            comparison_cache[key] = (sig, doc)
-            comparison_cache.move_to_end(key)
-            while len(comparison_cache) > COMPARISON_CACHE_MAX:
-                comparison_cache.popitem(last=False)
-        return doc
+            try:
+                out = comparison.compare_clusters(with_members(eid), with_members(replay), ds_rep, layer, ds_src)
+            except (KeyError, IndexError) as e:
+                raise HTTPException(409, f"The discovery files of '{eid}' and '{replay}' do not match their layers "
+                                         f"({e}).")
+            notes = ["The strip counts clusters by best match only; the list also tests whether the other model can "
+                     "read each cluster apart.",
+                     "Readability uses a difference-of-means probe held out by prompt (layers 1 and up), which is "
+                     "more conservative than the map's score. A cluster counts as new only when the source model's "
+                     "own probe reads it (0.8 or more) and the other model's does not."]
+            if not out["clusters"]:
+                notes.append("This layer has no stable clusters in the source experiment.")
+            doc = jsonable({"replay": replay, "replay_model": rspec.model, "layer": layer, **out, "notes": notes})
+            with state:
+                comparison_cache[key] = (sig, doc)
+                comparison_cache.move_to_end(key)
+                while len(comparison_cache) > COMPARISON_CACHE_MAX:
+                    comparison_cache.popitem(last=False)
+            return doc
+        finally:
+            with state:
+                comparison_flights.pop(key, None)
+            flight.set()
 
     stale_memo: dict = {}
 

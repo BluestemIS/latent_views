@@ -219,16 +219,18 @@ stored like a capture's. The replay is a new experiment of its own (named `repla
 the source), analysed and given discovery like any other, so every tab works on it. Its token probabilities are
 empty: the replaying model did not choose those tokens.
 
-1. Run a second server for the other model on its own port, in the same data directory so both see the same
-   experiments, for example (the 2B server keeps running on 8810):
+1. Capture the experiment with the model whose clusters you want to examine (here the larger one, whose own text is
+   replayed): run a server for it on its own port, in the same data directory so both servers see the same
+   experiments, for example (the 2B server keeps running on 8810), and run the experiment there (for instance the
+   mode discovery):
 
        uv run python -m latent_views.server --model Qwen/Qwen3.5-4B --port 8811 --data-dir ./data
 
-2. Open it, pick an experiment captured by another model, and click **Replay through Qwen/Qwen3.5-4B** in the header.
-   The button shows only for a done experiment that this server's model did not capture, that is not itself a replay,
-   and that pools nothing. When the replay cannot run (the tokenizer decodes the tokens differently, or the disk
-   estimate does not fit) the server answers with the reasons and the page shows them next to the button.
-   `GET /api/experiments/{id}/replays` lists the replays of an experiment.
+2. On the other model's server (the 2B, port 8810) open that 4B experiment and click **Replay through
+   Qwen/Qwen3.5-2B** in the header. The button shows only for a done experiment that this server's model did not
+   capture, that is not itself a replay, and that pools nothing. When the replay cannot run (the tokenizer decodes the
+   tokens differently, or the disk estimate does not fit) the server answers with the reasons and the page shows them
+   next to the button. `GET /api/experiments/{id}/replays` lists the replays of an experiment.
 
 3. Open the source experiment (on either server). When it has a done replay, the **What the other model does not
    group** tab appears next to Similarity (a picker chooses between several replays; the newest is the default). It
@@ -237,18 +239,22 @@ empty: the replaying model did not choose those tokens.
 
    - **best match**: over every layer and stable cluster of the replay, the highest Jaccard overlap of members (the
      same tokens counted in both). From 0.5 up the verdict is **has it too**, and only the match is shown.
-   - **readability**: below that, the replay's states are tested at every layer for telling the cluster's tokens from
-     the other generated tokens, held out by prompt, with a shuffled control. This is a difference-of-means probe,
-     which is more conservative than the map's score (the map uses a fitted classifier; this one fits no weights). From 0.8 balanced
-     accuracy the verdict is **readable, not clustered**; below it, **new**. When no layer can be scored (for
-     example only one prompt, so nothing can be held out) the verdict is **not scored** and the reason is shown.
+   - **readability**: below that, the replay's states are tested at every layer from 1 up (not the embedding, where a
+     few words are separable for free) for telling the cluster's tokens from the other generated tokens, held out by
+     prompt, with a shuffled control. This is a difference-of-means probe, which is more conservative than the map's
+     score (the map uses a fitted classifier; this one fits no weights). From 0.8 balanced accuracy the verdict is
+     **readable, not clustered**. Below it the same probe is run on the source model's own states: if the source's
+     best accuracy is 0.8 or more the verdict is **new**, shown with both accuracies; if not, the cluster is only
+     weakly separable even in the model it came from, so the verdict is **not scored** ("the source model's own
+     probe barely separates this cluster ..."). It is also **not scored** when no layer can be scored (for example
+     only one prompt, so nothing can be held out), with the reason shown.
 
    The list is ranked new first (lowest accuracy first), then not scored, readable, and has it too. The depth strip
    above it counts, for every layer of the source, the clusters with and without a match; it uses the best match
    only (readability for every layer is too slow), and a click moves the map to that layer.
 
-   What **new** means: no cluster of the other model overlaps this one by half, and a simple linear probe cannot
-   separate its tokens in any layer of the other model. It does not mean the other model lacks the concept: a richer
+   What **new** means: no cluster of the other model overlaps this one by half, a simple linear probe reads the cluster
+   in the source model (0.8 or more), and the same probe cannot separate its tokens in any layer of the other model. It does not mean the other model lacks the concept: a richer
    probe could still find it, and 0.5 and 0.8 are judgment calls, not tested thresholds. Clustering also depends on k
    and on discovery's own randomness, so a cluster the other model "has" or "does not have" at one k can change at
    another. Both models read exactly the same text, which is one model's own answers, so a difference can also come

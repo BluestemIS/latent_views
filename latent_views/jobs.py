@@ -7,6 +7,7 @@ and discovery use the GPU (without the model) right after it, so nothing else sh
 from __future__ import annotations
 
 import os
+import socket
 import threading
 from collections.abc import Callable
 from typing import Literal
@@ -105,7 +106,7 @@ class Jobs:
             if spec is not None and spec.replay_of == eid:
                 raise JobBusy(f"The running job replays experiment '{eid}'; wait for it to finish.")
             owner = self.store.live_owner(eid)
-            if owner is not None and owner.get("pid") != os.getpid():
+            if owner is not None and (owner.get("host"), owner.get("pid")) != (socket.gethostname(), os.getpid()):
                 raise JobBusy(f"Experiment '{eid}' is running under another server (process {owner.get('pid')}); "
                               f"wait for it to finish.")
             users = self.store.pooled_by(eid)

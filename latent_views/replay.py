@@ -6,12 +6,13 @@ prompt, sample, pos, token_id, is_prompt and text; prob is NaN (this model did n
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
 import numpy as np
 import torch
 
-from latent_views.capture import d_model, n_points, token_texts
+from latent_views.capture import REPLACEMENT, d_model, n_points, token_texts
 from latent_views.store import RESERVE_BYTES, ExperimentSpec, Store, TokenRow, disk_estimate, free_bytes
 
 
@@ -22,6 +23,16 @@ def _runs(store: Store, source: str) -> list[tuple[int, np.ndarray]]:
     runs = t.run[order]
     cuts = np.flatnonzero(np.diff(runs)) + 1
     return [(int(runs[g[0]]), g) for g in np.split(order, cuts) if len(g)]
+
+
+def _same_text(stored: str, ours: str) -> bool:
+    """A run's stored text against what this tokenizer decodes it to. Experiments captured before token_texts decoded
+    whole runs store U+FFFD for a character split over tokens (the server repairs those in memory from its own
+    tokenizer), so a run of replacement characters stands for any text."""
+    if REPLACEMENT not in stored:
+        return stored == ours
+    parts = re.split(f"{REPLACEMENT}+", stored)
+    return re.fullmatch(".*?".join(re.escape(p) for p in parts), ours, re.DOTALL) is not None
 
 
 def check_replay(rt, store: Store, source: str) -> list[str]:
@@ -40,7 +51,7 @@ def check_replay(rt, store: Store, source: str) -> list[str]:
     vocab = len(rt.tok)
     if len(t) and int(t.token_id.max()) >= vocab:
         out.append(f"The source has token ids this model does not have (its vocabulary has {vocab}).")
-    elif any("".join(t.text[i] for i in g) != "".join(token_texts(rt.tok, [int(x) for x in t.token_id[g]]))
+    elif any(not _same_text("".join(t.text[i] for i in g), "".join(token_texts(rt.tok, [int(x) for x in t.token_id[g]])))
              for _, g in _runs(store, source)):
         out.append("This model's tokenizer decodes some of the source's tokens to different text.")
     need = disk_estimate(meta["n_tokens"], n_points(rt), d_model(rt))

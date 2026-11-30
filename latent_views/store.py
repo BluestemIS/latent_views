@@ -43,6 +43,35 @@ def _pid_alive(pid) -> bool:
     return True
 
 
+def _boot_id() -> str | None:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _proc_start(pid: int) -> str | None:
+    """Field 22 of /proc/<pid>/stat (the process's start time in clock ticks since boot); None when unreadable."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rindex(")") + 2:].split()[19]  # after the command name, which may hold spaces
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _owner_alive(o: dict) -> bool:
+    """The owner process (on this host) still runs: its pid exists and, where the record and /proc allow the check,
+    it is the same boot and the same process (a reused pid has another start time)."""
+    pid = o.get("pid")
+    if not _pid_alive(pid):
+        return False
+    if o.get("boot_id") and _boot_id() and o["boot_id"] != _boot_id():
+        return False
+    if o.get("proc_start") and _proc_start(pid) and o["proc_start"] != _proc_start(pid):
+        return False
+    return True
+
+
 @dataclass
 class ExperimentSpec:
     name: str
@@ -169,7 +198,8 @@ class Store:
         (self.root / eid / "cache").mkdir()
         meta = dict(status="running", n_points=n_points, d_model=d_model, n_tokens=0, error=None,
                     created=now.isoformat(timespec="seconds"),
-                    owner=dict(pid=os.getpid(), host=socket.gethostname(), started=now.isoformat(timespec="seconds")))
+                    owner=dict(pid=os.getpid(), host=socket.gethostname(), started=now.isoformat(timespec="seconds"),
+                               boot_id=_boot_id(), proc_start=_proc_start(os.getpid())))
         self._write(eid, {"spec": spec.to_dict(), "meta": meta})
         return eid
 
@@ -224,7 +254,7 @@ class Store:
             return None
         if o.get("host") != socket.gethostname():
             return o
-        return o if _pid_alive(o.get("pid")) else None
+        return o if _owner_alive(o) else None
 
     def _reconcile(self, eid: str) -> None:
         """After a crash, cut tokens.jsonl and every L{k}.bin back to the rows all of them hold completely."""

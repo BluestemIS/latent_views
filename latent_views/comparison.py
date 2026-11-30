@@ -59,12 +59,15 @@ def best_match(members: np.ndarray, layers: list[list[dict]]) -> dict | None:
 
 
 def _readable_many(ds: Dataset, members_list: list[np.ndarray], layers: Iterable[int] | None) -> list[dict]:
-    """readable() for several member sets, each layer loaded once."""
+    """readable() for several member sets, each layer loaded once. Layer 0 (the embedding: one vector per token id, so
+    a cluster of a few words is "readable" there for free) is not swept unless asked for."""
+    if not members_list:
+        return []
     gen = np.flatnonzero(ds.generated())
     groups = ds.holdout_of_row()[gen]
     ys = [_mask(m, len(ds.tokens))[gen] for m in members_list]
     out = [{"layer": None, "acc": None, "control": None, "reason": None} for _ in members_list]
-    for L in (range(ds.n_points) if layers is None else layers):
+    for L in (range(1, ds.n_points) if layers is None else layers):
         X = ds.layer(L)[gen]
         for best, y in zip(out, ys):
             r = separability(X, y, groups, method="diff_means")
@@ -86,13 +89,19 @@ def readable(ds_replay: Dataset, members: np.ndarray, layers: Iterable[int] | No
     return _readable_many(ds_replay, [members], layers)[0]
 
 
-def verdict(match: dict | None, read: dict) -> str:
-    """"has" (best match >= MATCH; `read` may be None), else "readable" (acc >= READABLE), "new" (acc below it), "unscored" (no acc)."""
+def verdict(match: dict | None, read: dict | None, source: dict | None = None) -> str:
+    """"has" (best match >= MATCH; `read` may be None), else "readable" (acc >= READABLE), "new" (acc below it),
+    "unscored" (no acc). With `source` (the source model's own readability of the cluster), "new" needs its acc to be
+    >= READABLE too: a cluster the source model barely separates says nothing about the other model, so "unscored"."""
     if match is not None and match["jaccard"] >= MATCH:
         return "has"
     if read is None or read.get("acc") is None:
         return "unscored"
-    return "readable" if read["acc"] >= READABLE else "new"
+    if read["acc"] >= READABLE:
+        return "readable"
+    if source is not None and (source.get("acc") is None or source["acc"] < READABLE):
+        return "unscored"
+    return "new"
 
 
 def _rank(c: dict):
@@ -102,11 +111,27 @@ def _rank(c: dict):
     return (_ORDER[c["verdict"]], acc if acc is not None else 0.0, -c["size"])
 
 
-def compare_clusters(src_doc: dict, rep_doc: dict, ds_rep: Dataset, layer: int) -> dict:
+def _reason(verdict_: str, read: dict | None, source: dict | None) -> str | None:
+    if verdict_ != "unscored":
+        return None
+    if read is not None and read.get("acc") is None:
+        return read.get("reason")
+    if source is not None and source.get("acc") is None:
+        return f"the source model's own probe could not score this cluster ({source.get('reason')})"
+    if source is not None:
+        return (f"the source model's own probe barely separates this cluster (best {source['acc']:.2f}), so the "
+                "comparison cannot say")
+    return None
+
+
+def compare_clusters(src_doc: dict, rep_doc: dict, ds_rep: Dataset, layer: int, ds_src: Dataset | None = None) -> dict:
     """{"clusters": [...], "strip": [...]}: per stable source cluster at `layer` its best match in the replay's
     discovery, its readability in the replay and a verdict, ranked new, unscored, readable, has (lowest accuracy
     first; has by lowest overlap first). A cluster with match >= MATCH is "has" and its "readable" is None (not
-    computed). The others are scored per replay layer, each layer loaded once. strip: per source layer the stable
+    computed). The others are scored per replay layer (layers 1 and up), each layer loaded once. With `ds_src` (the
+    source experiment's dataset, the same token rows) they are also scored in the source model ("source_readable"), and
+    "new" needs the source's accuracy >= READABLE as well (else "unscored", with a "reason"); without it
+    "source_readable" is None. strip: per source layer the stable
     clusters without ("new") and with ("has") a match >= MATCH, by best match only."""
     rep_layers = rep_doc["layers"]
     stable = [c for c in src_doc["layers"][layer] if c.get("stable")]
@@ -117,12 +142,18 @@ def compare_clusters(src_doc: dict, rep_doc: dict, ds_rep: Dataset, layer: int) 
     todo = [i for i, m in enumerate(matches) if m is None or m["jaccard"] < MATCH]
     reads = dict(zip(todo, _readable_many(ds_rep, [np.asarray(stable[i]["members"], np.int64) for i in todo],
                                           None)))
+    src_reads = {}
+    if ds_src is not None:
+        src_reads = dict(zip(todo, _readable_many(ds_src, [np.asarray(stable[i]["members"], np.int64) for i in todo],
+                                                  None)))
     clusters = []
     for i, c in enumerate(stable):
-        read = reads.get(i)
+        read, sread = reads.get(i), src_reads.get(i)
+        v = verdict(matches[i], read, sread)
         clusters.append({"id": c["id"], "size": c.get("size", len(c["members"])), "tag": c.get("tag"),
                          "top_tokens": c.get("top_tokens"), "passages": c.get("passages"),
-                         "match": matches[i], "readable": read, "verdict": verdict(matches[i], read)})
+                         "match": matches[i], "readable": read, "source_readable": sread, "verdict": v,
+                         "reason": _reason(v, read, sread)})
     clusters.sort(key=_rank)
     strip = []
     for l, cs in enumerate(src_doc["layers"]):

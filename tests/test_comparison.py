@@ -137,5 +137,41 @@ def test_compare_clusters_cost_and_unscored_ranking(tmp_path, monkeypatch):
     by = {c["id"]: c for c in out["clusters"]}
     assert [c["verdict"] for c in out["clusters"]] == ["new", "unscored", "readable", "has"]
     assert by[0]["readable"] is None
-    assert len(calls) == 3 * rep.n_points  # the has cluster is never scored
-    assert sorted(loads) == list(range(rep.n_points))  # each layer loaded once
+    assert len(calls) == 3 * (rep.n_points - 1)  # the has cluster is never scored, nor layer 0
+    assert sorted(loads) == list(range(1, rep.n_points))  # each layer loaded once
+
+
+def test_readable_skips_layer_zero_and_empty_lists_load_nothing(tmp_path):
+    from latent_views.comparison import _readable_many
+    ds, rows, d = ds_and_rows(tmp_path)
+    r = readable(Planted(ds, rows, d, at=[0]), rows)  # separable only in the embedding: not readable
+    assert r["layer"] != 0 and (r["acc"] is None or r["acc"] < READABLE)
+    loads = []
+    orig = ds.layer
+    ds.layer = lambda k: (loads.append(k), orig(k))[1]
+    assert _readable_many(ds, [], None) == [] and loads == []
+    src = {"layers": [[cl(0, rows)]]}
+    out = compare_clusters(src, {"layers": [[cl(0, rows)]]}, ds, 0)
+    assert out["clusters"][0]["verdict"] == "has" and loads == []  # every cluster matched: no layer is read
+
+
+def test_new_needs_the_source_to_read_the_cluster(tmp_path):
+    ds, rows, d = ds_and_rows(tmp_path)
+    gen = np.flatnonzero(ds.generated())
+    hold = ds.holdout_of_row()
+    r_a = gen[np.isin(hold[gen], [0, 1, 2])]   # the source reads it, the replay does not
+    r_b = gen[::2]                             # scattered over every prompt: the source cannot read it either
+    src_ds = Planted(ds, r_a, d, at=[1, 2])
+    rep_ds = Planted(ds, gen[:0], d, at=[])
+    src = {"layers": [[cl(0, r_a), cl(1, r_b)]]}
+    rep_doc = {"layers": [[], [], []]}
+    out = compare_clusters(src, rep_doc, rep_ds, 0, ds_src=src_ds)
+    by = {c["id"]: c for c in out["clusters"]}
+    assert by[0]["verdict"] == "new" and by[0]["source_readable"]["acc"] >= READABLE
+    assert by[1]["verdict"] == "unscored" and by[1]["source_readable"]["acc"] < READABLE
+    assert by[1]["reason"].startswith("the source model's own probe barely separates this cluster (best 0.")
+    assert by[1]["reason"].endswith("so the comparison cannot say")
+    assert [c["id"] for c in out["clusters"]] == [0, 1]  # new, then unscored
+    old = compare_clusters(src, rep_doc, rep_ds, 0)  # without the source dataset: as before
+    assert {c["id"]: c["verdict"] for c in old["clusters"]} == {0: "new", 1: "new"}
+    assert all(c["source_readable"] is None for c in old["clusters"])

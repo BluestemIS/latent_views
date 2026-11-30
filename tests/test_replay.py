@@ -1,3 +1,4 @@
+import json
 import threading
 from types import SimpleNamespace
 
@@ -69,3 +70,24 @@ def test_replay_spec_fields(synthetic_store):
     assert (s.type, s.samples, s.max_new_tokens, s.temperature, s.seed) == \
         (src.type, src.samples, src.max_new_tokens, src.temperature, src.seed)
     assert s.sets == src.sets
+
+
+def test_check_replay_accepts_character_split_stored_as_replacement(synthetic_store):
+    """Experiments captured before token_texts decoded runs stored U+FFFD for a character split over tokens; the
+    server repairs those in memory, so replaying them must not be refused for it."""
+    store, eid, _ = synthetic_store
+    path = store.root / eid / "tokens.jsonl"
+    docs = [json.loads(x) for x in path.read_text().splitlines()]
+    first = [d for d in docs if d["run"] == 0 and d["pos"] in (3, 4)]
+    assert len(first) == 2
+
+    def rewrite(texts):
+        for d, x in zip(first, texts):
+            d["text"] = x
+        path.write_text("".join(json.dumps(d) + "\n" for d in docs))
+
+    rewrite(["\ufffd", "\ufffd"])
+    assert check_replay(rt_for(), store, eid) == []
+    rewrite(["\ufffd", "XX"])  # a real mismatch next to a replacement character is still refused
+    got = check_replay(rt_for(), store, eid)
+    assert len(got) == 1 and "decodes" in got[0]

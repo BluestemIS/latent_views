@@ -1288,12 +1288,15 @@ def set_layer(pg, k):
 def test_models_tab(browser, app_with_discovery, make_experiment):
     app, store, eid = app_with_discovery
     lone, _ = make_experiment(store, name="lone", seed=9)
-    rep = add_replay(store, eid)
-    note = ("Both models read exactly the same text: the larger model's own answers. A cluster with no counterpart is "
-            "something the smaller model does not group, even when given the same words.")
+    reps = [add_replay(store, eid)]
+    note = (f"Both models read exactly the same text: {MODEL}'s own answers. A cluster with no counterpart is "
+            "something replay/model-9B does not group, even when given the same words.")
     n_points = store.meta(eid)["n_points"]
 
     def act(pg, url, w):
+        if not any(e["id"] == reps[0] for e in store.list()):  # the first viewport deleted it
+            reps[0] = add_replay(store, eid)
+        rep = reps[0]
         pg.goto(url)
         pg.select_option("#experiment", lone)  # no replay: no tab
         view_shown(pg)
@@ -1320,6 +1323,12 @@ def test_models_tab(browser, app_with_discovery, make_experiment):
         assert n >= 1 and pg.locator("#mod-list .verdict").count() == n
         assert pg.evaluate("window.__lv.modRows.length") == n
         assert pg.locator("#mod-list li").first.locator(".c-key:has-text('best match')").count() == 1
+        rows = pg.evaluate("window.__lv.modRows")
+        have = pg.evaluate("""async (a) => {
+          const r = await (await fetch(`api/experiments/${a.eid}/comparison?replay=${a.rep}&layer=2`)).json();
+          return r.clusters.filter((c) => c.source_readable && c.source_readable.acc != null).length;
+        }""", {"eid": eid, "rep": rep})
+        assert pg.locator("#mod-list .c-key:has-text('source model')").count() == have
         pg.locator("#mod-list li button:has-text('Show on map')").first.click()
         tab_active(pg, "map")
         pg.wait_for_function("window.__lv.marked.length > 0")
@@ -1340,4 +1349,13 @@ def test_models_tab(browser, app_with_discovery, make_experiment):
         tab_active(pg, "models")
         pg.wait_for_function("document.getElementById('mod-status').textContent.includes('no discovery for token, k 32')")
         assert pg.locator("#mod-list li").count() == 0
+        pg.click("#tab-discovery")
+        pg.click("#disc-k button[data-k='8']")
+        pg.click("#tab-models")
+        pg.wait_for_selector("#mod-list li")
+        pg.evaluate("rep => fetch(`api/experiments/${rep}`, {method: 'DELETE'})", rep)  # the replay goes away
+        pg.click("#tab-map")
+        pg.click("#tab-models")
+        pg.wait_for_function("document.getElementById('mod-status').textContent.includes('no longer available')")
+        assert pg.locator("#mod-list li").count() == 0 and pg.locator("#mod-strip button").count() == 0
     check(browser, app, act, allow=("status of 400",))
