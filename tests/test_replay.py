@@ -91,3 +91,19 @@ def test_check_replay_accepts_character_split_stored_as_replacement(synthetic_st
     rewrite(["\ufffd", "XX"])  # a real mismatch next to a replacement character is still refused
     got = check_replay(rt_for(), store, eid)
     assert len(got) == 1 and "decodes" in got[0]
+
+
+def test_same_text_is_linear_and_exact():
+    import time
+    from latent_views.replay import _same_text
+    mid = "x" * 250
+    for k in (10, 40):
+        stored = "Party " + "� " * k + mid + "end."
+        ours = "Party " + "😀 " * k + mid + "end!"  # differs in the last character
+        t0 = time.time()
+        assert not _same_text(stored, ours)
+        assert time.time() - t0 < 0.5
+        assert _same_text(stored, "Party " + "😀 " * k + mid + "end.")
+        assert not _same_text(stored, "Party " + "😀 " * (k - 1) + mid + "end.")  # a part is missing
+    assert _same_text("�", "😀") and _same_text("a��b", "a😀b") and _same_text("a�b", "ab")
+    assert not _same_text("ab�", "a") and not _same_text("�ab", "ab"[:1])

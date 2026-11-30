@@ -11,10 +11,10 @@ const note = (source, replay) => `Both models read exactly the same text: ${sour
 const LAYER0 = 'Pick a layer above 0.';
 const VERDICT = { new: 'new', readable: 'readable, not clustered', has: 'has it too', unscored: 'not scored' };
 const VERDICT_HELP = {
-  new: 'No cluster of the other model overlaps it by half, and the other model cannot tell its tokens apart (held out by prompt)',
+  new: 'The other model neither clusters it (no cluster shares half its tokens) nor reads it apart (held out by prompt), while the source model\'s own probe does',
   readable: 'The other model has no such cluster, but its states do tell these tokens apart',
   has: 'The other model has a cluster that shares at least half of these tokens',
-  unscored: 'The other model\'s readability of these tokens could not be measured',
+  unscored: 'The other model\'s readability of these tokens could not be measured, or the source model\'s own probe barely separates them',
 };
 // a token as shown: line breaks and tabs made visible, a token of spaces only too
 const WS = { ' ': '␣', '\n': '↵', '\t': '⇥', '\r': '' };

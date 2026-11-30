@@ -32,7 +32,16 @@ def _same_text(stored: str, ours: str) -> bool:
     if REPLACEMENT not in stored:
         return stored == ours
     parts = re.split(f"{REPLACEMENT}+", stored)
-    return re.fullmatch(".*?".join(re.escape(p) for p in parts), ours, re.DOTALL) is not None
+    first, last, middle = parts[0], parts[-1], parts[1:-1]
+    if len(ours) < len(first) + len(last) or not ours.startswith(first) or not ours.endswith(last):
+        return False
+    pos, end = len(first), len(ours) - len(last)
+    for part in middle:  # each part at its leftmost place after the previous one: linear, no backtracking
+        i = ours.find(part, pos, end)
+        if i < 0:
+            return False
+        pos = i + len(part)
+    return True
 
 
 def check_replay(rt, store: Store, source: str) -> list[str]:
