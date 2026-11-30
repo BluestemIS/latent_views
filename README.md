@@ -200,7 +200,7 @@ the model: everything comes from the stored states.
   none. Below 0.5 (or none) the direction is called unreliable: its row and column are faded and it never appears in
   the surprising pairs. A high cosine with an unreliable finding says little.
 - **Surprising pairs.** Pairs where both findings are reliable and their tokens do not overlap (inside one
-  experiment, the shared tokens are under half of the smaller finding, and under half of either finding lies in the
+  experiment, the shared tokens are under half of the smaller finding, and a finding paired with a set does not lie half in the
   hidden second set of a two-set experiment; across experiments there is no overlap to test), ranked by the size of
   the cosine, strongly negative ones included, top 15. Pairs that overlap are similar for a trivial reason. A set
   against a set inside one experiment, and two sets with the same name across experiments, are not listed either

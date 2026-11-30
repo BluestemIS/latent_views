@@ -126,6 +126,17 @@ def test_finding_in_the_hidden_second_set_is_not_surprising(synthetic_store):
     assert doc["pairs"] == []
 
 
+def test_mirror_finding_against_another_finding_is_still_a_candidate(synthetic_store):
+    store, eid, _ = synthetic_store
+    store.save_labels(eid, [{"name": "inB", "spans": [[r, 3, 8] for r in range(8, 16)]},
+                            {"name": "inA", "spans": [[r, 3, 8] for r in range(0, 8)]}])
+    doc = compare(store, (Dataset.open(store, eid), eid), None, 3, "token", 8)
+    names = [f["name"] for f in doc["findings"]]
+    got = {frozenset((names[p["a"]], names[p["b"]])) for p in doc["pairs"]}
+    assert frozenset(("inB", "inA")) in got
+    assert frozenset(("A", "inB")) not in got
+
+
 def test_direction_equals_finding_size(discovery_store):
     from latent_views.sources import finding_size
     store, eid = discovery_store

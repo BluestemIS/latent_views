@@ -180,8 +180,9 @@ def compare(store, a, b, layer: int, variant: str, k: int) -> dict:
                 continue
             both_sets = info[i]["kind"] == "set" and info[j]["kind"] == "set"
             if owner[i] == owner[j]:
-                # a set against a set is the experiment's design; a finding in the hidden mirror set is A's opposite
-                skip[i, j] = both_sets or mirror[i] >= OVERLAP or mirror[j] >= OVERLAP
+                # a set against a set is the experiment's design; a finding in the hidden mirror set is a set's opposite
+                a_set, b_set = info[i]["kind"] == "set", info[j]["kind"] == "set"
+                skip[i, j] = both_sets or (a_set and mirror[j] >= OVERLAP) or (b_set and mirror[i] >= OVERLAP)
             else:
                 skip[i, j] = both_sets and info[i]["name"] == info[j]["name"]  # same prompts: alike by construction
     pairs = surprising(C, O, reliable, skip=skip)
