@@ -256,7 +256,9 @@ async function loadView() {
           v = await api(`api/experiments/${encodeURIComponent(eid)}/view?layer=${layer}&mode=${mode}`);
           v.eid = eid;
           prepare(v);
-          if (seq === viewSeq) { // a view requested before a labels change embeds the old label scores
+          // not cached: a view requested before a labels change embeds the old label scores, and one served while
+          // the GPU was busy lacks them (it is fetched again when the job ends)
+          if (seq === viewSeq && !v.labels_pending) {
             views.set(key, v);
             while (views.size > VIEW_CACHE) views.delete(views.keys().next().value);
           }
@@ -455,6 +457,11 @@ function renderReadout() {
       ul.appendChild(li);
     }
     sep.appendChild(ul);
+  }
+  if (v?.labels_pending && S.labels.length) {
+    const note = el('div', 'small muted ro-pending', 'hand labels: scored when the running job finishes');
+    note.title = v.labels_pending;
+    sep.appendChild(note);
   }
   r.appendChild(sep);
   if (S.markedWhat) {
@@ -967,6 +974,9 @@ async function pollOnce() {
     if (id && row?.status !== 'running') S.pending = null; // (a status read before the job started says idle)
     if (id && row?.status === 'done') return openExperiment(id);
     if (S.eid && (viewFailed || S.detail?.meta.status !== 'done' || !S.scores)) openExperiment(S.eid);
+    else if (S.view?.labels_pending) loadView(); // the shown layer's label scores can be computed now
+  } else if (!busy && S.view?.labels_pending && S.eid === S.view.eid) {
+    loadView(); // a view served while another request held the GPU
   } else if (!busy && viewFailed && !retried && S.eid && S.detail?.meta.status === 'done') {
     retried = true; // once: a 409 can arrive after the poll saw the job end; other failures would just repeat
     openExperiment(S.eid);

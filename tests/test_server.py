@@ -456,6 +456,31 @@ def test_recompute_while_job_runs_is_409_at_once(setup, monkeypatch):
 SPANS = [[r, 3, 5] for r in range(0, 16, 2)]
 
 
+def test_cached_view_served_during_job_with_label_scores_pending(setup, monkeypatch):
+    # a labelled experiment whose view geometry is cached but whose label scores for the layer are not: while a job
+    # holds the GPU, the view still comes back (set scores, no label scores, a pending note); after it, all of it
+    client, store, eid = setup
+    assert client.get(f"/api/experiments/{eid}/view", params={"layer": 1, "mode": "token"}).status_code == 200
+    assert client.put(f"/api/experiments/{eid}/labels",
+                      json=[{"name": "mine", "color": "#123456", "spans": SPANS}]).status_code == 200
+    gate = threading.Event()
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture(gate))
+    job = client.post("/api/experiments", json=small_spec()).json()["id"]
+    try:
+        t0 = time.time()
+        r = client.get(f"/api/experiments/{eid}/view", params={"layer": 1, "mode": "token"})
+        assert time.time() - t0 < 5
+        assert r.status_code == 200
+        v = r.json()
+        assert v["coords"] and "A" in v["scores"] and "mine" not in v["scores"]
+        assert job in v["labels_pending"]
+    finally:
+        gate.set()
+        wait_idle(client)
+    v = client.get(f"/api/experiments/{eid}/view", params={"layer": 1, "mode": "token"}).json()
+    assert "mine" in v["scores"] and v["labels_pending"] is None
+
+
 def test_stale_compute_not_saved_after_delete_of_another(setup, make_experiment, monkeypatch):
     # a label-score compute starts, a labels PUT invalidates it, a DELETE of another experiment follows: the stale
     # result must still not be saved

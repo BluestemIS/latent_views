@@ -448,7 +448,15 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         except FileNotFoundError:
             v = views(eid, mode, layer)[-1]
         rows = v["rows"]
-        scores = {**set_only(v["scores"], {s.name for s in ds.sets}), **layer_label_scores(eid, mode, layer)}
+        # the geometry and set scores never wait for the GPU once cached; label scores not yet computed for this layer
+        # do, so while a job (or another request) holds it the view comes back without them and says why
+        try:
+            labels, pending = layer_label_scores(eid, mode, layer), None
+        except HTTPException as e:
+            if e.status_code != 409:
+                raise
+            labels, pending = {}, e.detail
+        scores = {**set_only(v["scores"], {s.name for s in ds.sets}), **labels}
         if mode == "token":
             sets, runs = ds.tokens.set[rows], ds.tokens.run[rows]
         else:
@@ -457,7 +465,8 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         # "components" is left out (the page does not use it)
         doc = {"layer": layer, "mode": mode, "coords": float32_list(v["coords"]), "rows": rows.tolist(),
                "var_ratio": jsonable(v["var_ratio"]), "scores": jsonable(scores),
-               "regions": jsonable(v["regions"]), "sets": sets.tolist(), "runs": runs.tolist()}
+               "regions": jsonable(v["regions"]), "sets": sets.tolist(), "runs": runs.tolist(),
+               "labels_pending": pending}
         return Response(json.dumps(doc, allow_nan=False), media_type="application/json")
 
     @app.get("/api/experiments/{eid}/scores")

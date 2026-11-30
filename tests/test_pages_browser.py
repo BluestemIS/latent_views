@@ -321,8 +321,9 @@ def test_label_from_lasso(browser, app):
 
 
 def test_label_while_job_runs(browser, synthetic_store):
-    """After a labels PUT the view's label scores need computing; while a job holds the GPU that answers 409: the map
-    keeps its points and shows the server's sentence, and the label scores come when the job ends."""
+    """While a job holds the GPU, a labelled experiment's cached layers are still drawn: the label scores the view
+    cannot compute yet are marked pending in the readout, and arrive when the job ends. This holds for the layer
+    shown after a label save and for a layer never viewed before."""
     store, eid, _ = synthetic_store
     status = {"eid": "other", "stage": None, "done": 0, "total": 0, "error": None}
     jobs = SimpleNamespace(busy=False, status=lambda: dict(status))
@@ -335,18 +336,29 @@ def test_label_while_job_runs(browser, synthetic_store):
         pg.select_option("#experiment", eid)
         view_shown(pg)
         readout_has(pg, "A vs B: 0")  # scored before the job starts
+        for k in range(4):  # every layer's geometry cached, as after an analysis
+            pg.evaluate(f"fetch('api/experiments/{eid}/view?layer={k}&mode=token')")
+        pg.wait_for_timeout(300)
         jobs.busy, status["stage"] = True, "capture"
         watch_drawn(pg)
         label_text_selection(pg, "busy")
-        pg.wait_for_function("document.getElementById('message').textContent.includes('A job is running')")
-        assert pg.is_visible("#message")
+        readout_has(pg, "scored when the running job finishes")
+        assert not pg.inner_text("#message").strip()
         assert pg.evaluate("window.__minDrawn") > 0 and pg.evaluate("window.__lv.view") is not None  # not blanked
+        # a layer not viewed since the labels changed: drawn at once, its label scores pending too
+        other = (pg.evaluate("window.__lv.layer") + 1) % 4
+        pg.fill("#layer", str(other))
+        pg.dispatch_event("#layer", "input")
+        pg.wait_for_function(f"window.__lv.view && window.__lv.view.layer === {other}")
+        assert pg.evaluate("window.__lv.drawn") > 0 and not pg.inner_text("#message").strip()
+        readout_has(pg, "scored when the running job finishes")
         pg.wait_for_function("document.getElementById('job').textContent.includes('capture')")  # the poll saw it
         jobs.busy, status["stage"] = False, None
-        pg.wait_for_function("!document.getElementById('message').textContent", timeout=10000)
+        pg.wait_for_function("!document.getElementById('readout').textContent.includes('running job')",
+                             timeout=10000)
         readout_has(pg, "busy")
         assert pg.evaluate("window.__lv.drawn") > 0
-    check(browser, app, act, allow=("status of 409",))
+    check(browser, app, act)
 
 
 def test_form_validation_and_estimate(browser, app):
