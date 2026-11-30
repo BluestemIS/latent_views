@@ -150,7 +150,8 @@ Separability of set A (pirate) against B, per token, logistic regression held ou
 **Concept atlas** (160 runs, 1 sample each; captured earlier the same day, before this run, so no timings). Per
 token, every group separates from the rest at 0.65–0.69 at L0, 0.91–0.97 at L4 and 0.96–1.00 from L6 to L14, then
 eases to 0.93–0.99 at L24. Per run, countries stay at 0.88–0.93 and cities at 0.92–0.93 at every layer, while the
-other groups reach 0.97–1.00 by L4: the two place groups are the ones the model keeps closest.
+other groups are at 0.93–1.00 by L4. Numbers is the slowest of those (0.93 at L4, 0.93–0.96 through L13, 0.97 or
+more from L14); the two place groups never get past 0.93, so they are the ones the model keeps closest.
 
 **Mode discovery, reduced** (1 sample, 64 new tokens: 312 runs, 23,072 tokens stored, 19,468 generated, 2.4 GB).
 Capture took 16 s, analysis 100 s (11 sets, one-vs-rest at every layer) and discovery at k = 8, 16 and 32 for all
@@ -175,7 +176,7 @@ Capture took 16 s, analysis 100 s (11 sets, one-vs-rest at every layer) and disc
     cluster 6, 1,196 tokens, 170 prompts) and of `.`, `?"`, `."`, `。` (L14 cluster 9, 1,118 tokens, 101 prompts).
   - The top-token lists rank by lift (share in the cluster against share overall). Every token seen only inside
     the cluster gets the same, maximal lift (×13.8 for all of the code cluster's top tokens), so the lists are
-    ties among tokens seen 3–10 times, ordered by count.
+    ties among tokens seen 4–10 times (in that code cluster), ordered by count.
 - **Modes from the chat sets show up deeper and at larger k.** The 10 chat kinds are 3% of the tokens each, but at
   k = 32 the *casual* requests make up 33–54% of a stable cluster at layers 6–20 (` 'd`, ` Could`, ` else`,
   ` If`, ` happy`; nearest passages such as "If you ever have another question or need assistance with
