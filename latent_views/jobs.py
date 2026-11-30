@@ -158,7 +158,11 @@ class Jobs:
         ds = Dataset.open(self.store, eid)
         progress = self._stage("sources")
         if what == "direct":
-            result = sources.direct(self.rt, ds, self.store, eid, finding, members, progress=progress)
-            sources.save(self.store, eid, finding, result)
+            try:
+                result = sources.direct(self.rt, ds, self.store, eid, finding, members, progress=progress)
+                sources.save(self.store, eid, finding, result)
+            except BaseException:
+                sources.means_path(self.store, eid, finding.key()).unlink(missing_ok=True)  # no result, no baseline
+                raise
         else:
             sources.ablate(self.rt, ds, self.store, eid, finding, members, top=top, progress=progress)

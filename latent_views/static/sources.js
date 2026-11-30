@@ -485,7 +485,11 @@ export function createSources(ctx) {
     const runs = S.detail?.runs || [];
     let run = null;
     if (f.kind === 'set') run = runs.find((r) => setName(r.set) === f.name)?.run ?? null;
-    else if (f.kind === 'label') run = S.labels.find((l) => l.name === f.name)?.spans?.[0]?.[0] ?? null;
+    else if (f.kind === 'label') {
+      // a label edited since this result was computed is another finding: do not name a passage from its new spans
+      if (R.stale) return null;
+      run = S.labels.find((l) => l.name === f.name)?.spans?.[0]?.[0] ?? null;
+    }
     else {
       const m = await api(`api/experiments/${enc()}/discovery/members?variant=${encodeURIComponent(f.variant)}` +
         `&k=${f.k}&layer=${f.layer}`);
@@ -501,7 +505,7 @@ export function createSources(ctx) {
     if (!f) return;
     let prompt;
     try { prompt = await memberPrompt(f); } catch (e) { out.textContent = e.message; return; }
-    const text = `${c.key} — ${TOOL[c.kind]}: ${prompt ?? '(no member run found)'}`;
+    const text = `${c.key} — ${TOOL[c.kind]}: ${prompt ?? (R.stale ? '(the finding was edited since this result; run it again for a passage)' : '(no member run found)')}`;
     let copied = false;
     try { await navigator.clipboard.writeText(text); copied = true; } catch { /* no clipboard: shown to copy by hand */ }
     const shownText = copied ? `Copied: ${text}` : `Copy this (the clipboard is not available here): ${text}`;

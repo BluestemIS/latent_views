@@ -230,7 +230,7 @@ def test_ablate_strong_component(rt, small_real):
     h = ds.layer(6)
     u, _ = finding_size(ds, store, members, 6)
     F_s = h[mem].mean(0, dtype=np.float64) @ u - h[other].mean(0, dtype=np.float64) @ u
-    assert a["F_clean"] == pytest.approx(F_s, rel=3e-2)
+    assert a["F_clean"] == pytest.approx(F_s, rel=5e-3)
     # a smaller re-run clears the old ablations
     a = ablate(rt, ds, store, eid, finding, members, top=1)
     assert sum(c["ablation"] is not None for c in a["components"]) == 1
@@ -265,7 +265,7 @@ def test_ablate_single_run(rt, small_real):
     h = ds.layer(5)
     u, _ = finding_size(ds, store, members, 5)
     F_mn = h[mem].mean(0, dtype=np.float64) @ u - h[non].mean(0, dtype=np.float64) @ u
-    assert a["F_clean"] == pytest.approx(F_mn, rel=3e-2)
+    assert a["F_clean"] == pytest.approx(F_mn, rel=5e-3)
 
 
 def test_ablate_shared_early_layers(rt, small_real, monkeypatch):
@@ -298,8 +298,8 @@ def test_ablate_shared_early_layers(rt, small_real, monkeypatch):
     for a, b in zip(shared["components"], full["components"]):
         assert a["key"] == b["key"]
         if a["ablation"] is not None:
-            assert a["ablation"]["effect"] == pytest.approx(b["ablation"]["effect"], abs=2e-2 * abs(full["F_clean"]))
-    assert shared["F_clean"] == pytest.approx(full["F_clean"], rel=1e-2)
+            assert a["ablation"]["effect"] == pytest.approx(b["ablation"]["effect"], abs=5e-3 * abs(full["F_clean"]))
+    assert shared["F_clean"] == pytest.approx(full["F_clean"], rel=2e-3)
 
 
 def test_api_direct_then_ablate(rt, small_real):
@@ -343,3 +343,22 @@ def test_api_direct_then_ablate(rt, small_real):
     assert all(c["ablation"]["baseline_shift"] is not None for c in a["components"] if c["ablation"])
     assert {"key": "set-L7-b-df7e70e5", "finding": a["finding"], "has_ablation": True,
             "stale": False} in client.get(base).json()
+
+
+def test_ablate_chunks_match_one_batch(rt, small_real, monkeypatch):
+    """Testing nodes in chunks (bounded GPU memory) gives the same effects as one batch."""
+    import latent_views.sources as src
+    store, eid = small_real
+    ds = Dataset.open(store, eid)
+    finding, members = resolve(ds, store, eid, "set", 6, name="A")
+    r = _direct_saved(rt, ds, store, eid, finding, members)
+    whole = ablate(rt, ds, store, eid, finding, members, top=5)
+    save(store, eid, finding, r)
+    monkeypatch.setattr(src, "ABLATION_CHUNK", 2)
+    chunked = ablate(rt, ds, store, eid, finding, members, top=5)
+    assert chunked["F_clean"] == pytest.approx(whole["F_clean"], rel=1e-2)
+    for a, b in zip(whole["components"], chunked["components"]):
+        assert a["key"] == b["key"]
+        if a["ablation"] is not None:
+            assert b["ablation"] is not None
+            assert a["ablation"]["effect"] == pytest.approx(b["ablation"]["effect"], abs=2e-2 * abs(whole["F_clean"]))

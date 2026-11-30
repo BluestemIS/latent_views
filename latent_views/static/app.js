@@ -449,7 +449,9 @@ function scoreLine(name, s, color, set = null) {
   const li = el('li');
   const i = el('i', 'sw');
   i.style.background = color ?? 'transparent';
-  li.append(i, el('span', 'ro-name', `${name}: `), el('span', s.acc == null ? 'muted' : null, fmtScore(s)));
+  const nm = el('span', 'ro-name', `${name}: `);
+  if (set != null && name.includes(' vs ')) nm.title = `The first set against the second: how well the layer tells them apart. "What produces this?" explains the first set (${set}).`;
+  li.append(i, nm, el('span', s.acc == null ? 'muted' : null, fmtScore(s)));
   if (set != null) li.append(' ', sources.button({ kind: 'set', name: set }, 'link'));
   return li;
 }

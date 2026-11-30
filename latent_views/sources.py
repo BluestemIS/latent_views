@@ -311,6 +311,7 @@ def direct(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
 
 
 ABLATION_MAX_TOP = 60
+ABLATION_CHUNK = 16  # tested nodes per forward pass (plus the clean row), bounding GPU memory
 DISAGREE_FLOOR = 0.03  # fractions of F: below this, both numbers are too small to call a disagreement
 
 
@@ -417,21 +418,27 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
             r_rows = np.flatnonzero(t.run == run)
             r_rows = r_rows[np.argsort(t.pos[r_rows], kind="stable")]
             ids = run_ids(ds, store, int(run))
-            handle = rt.layers[L - 1].register_forward_hook(grab)
-            try:
-                forward(rt, ids, rows, positions=[len(ids) - 1])
-            finally:
-                handle.remove()
-            x = got.pop("h")
-            if x.shape[:2] != (len(rows), len(ids)):
-                raise RuntimeError(f"residual at layer {L} has shape {tuple(x.shape)}, expected "
-                                   f"({len(rows)}, {len(ids)}, d)")
-            p = (x.float() @ u_t).double()  # [rows, T]
             mm = torch.from_numpy(in_mem[r_rows]).to(rt.dev)
             nn = torch.from_numpy(in_non[r_rows]).to(rt.dev)
-            sums_M += p[:, mm].sum(1)
-            sums_N += p[:, nn].sum(1)
-            del x, p
+            for c0 in range(1, max(len(rows), 2), ABLATION_CHUNK):  # tested rows in chunks, the clean row first
+                chunk = [rows[0]] + rows[c0:c0 + ABLATION_CHUNK]
+                handle = rt.layers[L - 1].register_forward_hook(grab)
+                try:
+                    forward(rt, ids, chunk, positions=[len(ids) - 1])
+                finally:
+                    handle.remove()
+                x = got.pop("h")
+                if x.shape[:2] != (len(chunk), len(ids)):
+                    raise RuntimeError(f"residual at layer {L} has shape {tuple(x.shape)}, expected "
+                                       f"({len(chunk)}, {len(ids)}, d)")
+                p = (x.float() @ u_t).double()  # [rows, T]
+                pm, pn = p[:, mm].sum(1), p[:, nn].sum(1)
+                if c0 == 1:  # the clean row is the same in every chunk: count it once
+                    sums_M[0] += pm[0]
+                    sums_N[0] += pn[0]
+                sums_M[c0:c0 + len(chunk) - 1] += pm[1:]
+                sums_N[c0:c0 + len(chunk) - 1] += pn[1:]
+                del x, p
             progress(i + 1, len(runs))
     proj_M = (sums_M / len(mem)).cpu().numpy()  # mean h_L . u per row: clean, then each ablated node
     proj_N = (sums_N / n_non).cpu().numpy() if n_non else None

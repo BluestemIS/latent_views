@@ -696,13 +696,19 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             raise HTTPException(404, "not run")
         return jsonable(result)
 
+    stale_memo: dict = {}
+
     @app.get("/api/experiments/{eid}/sources")
     def list_sources(eid: str):
         """[{key, finding, has_ablation, stale}] for every computed result, by key. stale: its finding no longer
         resolves to this key (a label edited or deleted, a cluster changed by a discovery re-run), so a POST for
         that finding would not return it."""
-        paths = sorted(store.cache_dir(known(eid)).glob("sources-*.json"))
+        cache = store.cache_dir(known(eid))
+        paths = sorted(cache.glob("sources-*.json"))
         ds = dataset(eid) if paths else None
+        # staleness depends on the labels and the discovery files: re-resolve only when one of them changed
+        sig = tuple((q.name, q.stat().st_mtime_ns)
+                    for q in [cache.parent / "labels.json", *sorted(cache.glob("discovery-*.json"))] if q.exists())
         out = []
         for p in paths:
             key = p.name[len("sources-"):-len(".json")]
@@ -711,11 +717,16 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
                 f = sources.Finding.from_dict(doc["finding"])
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            try:
-                current, _ = sources.resolve(ds, store, eid, f.kind, f.layer, f.name, f.variant, f.k, f.cluster)
-                stale = current.key() != key or current.to_dict() != doc["finding"]
-            except sources.FindingError:
-                stale = True
+            memo = stale_memo.get((eid, key))
+            if memo and memo[0] == (sig, p.stat().st_mtime_ns):
+                stale = memo[1]
+            else:
+                try:
+                    current, _ = sources.resolve(ds, store, eid, f.kind, f.layer, f.name, f.variant, f.k, f.cluster)
+                    stale = current.key() != key or current.to_dict() != doc["finding"]
+                except sources.FindingError:
+                    stale = True
+                stale_memo[(eid, key)] = ((sig, p.stat().st_mtime_ns), stale)
             out.append({"key": key, "finding": doc["finding"], "has_ablation": "F_clean" in doc, "stale": stale})
         return out
 
