@@ -92,3 +92,10 @@ def discovery_store(synthetic_store):
     store, eid, _ = synthetic_store
     discover(Dataset.open(store, eid), store, eid, ks=(8, 16), variant="token")
     return store, eid
+
+
+@pytest.fixture(autouse=True)
+def no_umap_by_default(monkeypatch):
+    """Jobs lay the map out with UMAP when cuML is installed; tests opt in with a fake fit (see test_server.py)."""
+    from latent_views import umap_layout
+    monkeypatch.setattr(umap_layout, "available", lambda: False)

@@ -32,6 +32,7 @@ from latent_views.capture import REPLACEMENT, d_model, n_points, token_texts
 from latent_views.dataset import Dataset, DatasetError
 from latent_views.discovery import retag
 from latent_views.experiments import estimate_tokens, format_prompt, starters, validate
+from latent_views import umap_layout
 from latent_views.jobs import JobBusy, Jobs, Pooled
 from latent_views.replay import check_replay
 from latent_views.store import RESERVE_BYTES, ExperimentSpec, Store, disk_estimate, free_bytes
@@ -411,7 +412,8 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
 
     @app.get("/api/info")
     def info():
-        return {"model": rt.name, "n_points": P, "d_model": D, "free_bytes": free_bytes(store.root), "models": MODELS}
+        return {"model": rt.name, "n_points": P, "d_model": D, "free_bytes": free_bytes(store.root), "models": MODELS,
+                "umap": umap_layout.available()}
 
     @app.get("/api/starters")
     def get_starters():
@@ -485,7 +487,8 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         discovery = sorted(({"variant": f[1], "k": int(f[2])} for f in found if f),
                            key=lambda d: (d["variant"], d["k"]))
         return {"id": eid, "spec": spec.to_dict(), "meta": m, "sets": [asdict(s) for s in sets], "sources": sources,
-                "runs": runs, "discovery": discovery}
+                "runs": runs, "discovery": discovery,
+                "umap": {m: umap_layout.has_layout(store, eid, m) for m in umap_layout.MODES}}
 
     @app.delete("/api/experiments/{eid}")
     def delete(eid: str):
@@ -505,10 +508,20 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         return jobs.status()
 
     @app.get("/api/experiments/{eid}/view")
-    def view(eid: str, layer: int, mode: str = "token"):
+    def view(eid: str, layer: int, mode: str = "token", projection: str = "pca"):
         check_mode(mode)
         check_layer(layer)
+        if projection not in ("pca", "umap"):
+            raise HTTPException(400, f"projection is pca or umap (got '{projection}').")
         ds = dataset(eid)
+        layout = None
+        if projection == "umap":
+            if not umap_layout.has_layout(store, eid, mode):
+                raise HTTPException(404, "No UMAP layout yet.")
+            try:
+                layout = umap_layout.load_layout(store, eid, mode, layer)
+            except (OSError, ValueError, KeyError) as e:
+                raise HTTPException(404, f"No UMAP layout yet ({e}).")
         try:  # a cached view is already sign-aligned (written in order from point 0): load only this one
             v = load_view(store.cache_dir(eid), mode, layer)
         except FileNotFoundError:
@@ -533,6 +546,11 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
                "var_ratio": jsonable(v["var_ratio"]), "scores": jsonable(scores),
                "regions": jsonable(v["regions"]), "sets": sets.tolist(), "runs": runs.tolist(),
                "labels_pending": pending}
+        if layout is not None:  # the PCA view's rows, laid out by UMAP
+            coords, center, scale = layout
+            if len(coords) != len(rows):
+                raise HTTPException(409, "The UMAP layout does not match this view's points; compute it again.")
+            doc.update(coords=float32_list(np.asarray(coords).reshape(-1)), center=center, scale=scale, projection="umap")
         return Response(json.dumps(doc, allow_nan=False), media_type="application/json")
 
     @app.get("/api/experiments/{eid}/scores")
@@ -642,6 +660,18 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         dataset(eid)
         try:
             jobs.start_discovery(eid, req.variant, tuple(dict.fromkeys(req.ks)))
+        except JobBusy as e:
+            raise HTTPException(409, str(e))
+        return jobs.status()
+
+    @app.post("/api/experiments/{eid}/umap")
+    def run_umap(eid: str):
+        known(eid)
+        if not umap_layout.available():
+            raise HTTPException(400, "UMAP needs the umap extra: uv sync --extra umap")
+        dataset(eid)
+        try:
+            jobs.start_umap(eid)
         except JobBusy as e:
             raise HTTPException(409, str(e))
         return jobs.status()

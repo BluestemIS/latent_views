@@ -1228,3 +1228,116 @@ def test_comparison_single_flight_clears_after_failure(setup, monkeypatch):
     assert app_client.get(f"/api/experiments/{eid}/comparison", params=params).status_code == 500
     boom[0] = False
     assert app_client.get(f"/api/experiments/{eid}/comparison", params=params).status_code == 200
+
+
+# ---- UMAP -------------------------------------------------------------------------------------------------------
+
+def fake_fit(X, init):
+    """A stand-in for cuML: the first three columns (so layouts are deterministic and need no GPU)."""
+    return np.asarray(X[:, :3], np.float32)
+
+
+@pytest.fixture
+def fake_umap(monkeypatch):
+    from latent_views import umap_layout
+    monkeypatch.setattr(umap_layout, "_fit", fake_fit)
+    monkeypatch.setattr(umap_layout, "_free_gpu_pools", lambda: None)
+    monkeypatch.setattr(umap_layout, "available", lambda: True)
+    return umap_layout
+
+
+def test_view_umap_projection(setup, fake_umap):
+    client, store, eid = setup
+    fake_umap.compute_layouts(__import__("latent_views.dataset", fromlist=["Dataset"]).Dataset.open(store, eid),
+                              store, eid)
+    for mode in ("token", "run"):
+        p = client.get(f"/api/experiments/{eid}/view", params={"layer": 2, "mode": mode}).json()
+        u = client.get(f"/api/experiments/{eid}/view", params={"layer": 2, "mode": mode, "projection": "umap"}).json()
+        coords, center, scale = fake_umap.load_layout(store, eid, mode, 2)
+        assert u["rows"] == p["rows"] and u["sets"] == p["sets"] and u["runs"] == p["runs"]
+        assert np.allclose(u["coords"], coords.reshape(-1), atol=1e-4) and len(u["coords"]) == 3 * len(u["rows"])
+        assert u["center"] == pytest.approx(center) and u["scale"] == pytest.approx(scale)
+        assert u["coords"] != p["coords"] and "A" in u["scores"]
+    assert client.get(f"/api/experiments/{eid}").json()["umap"] == {"token": True, "run": True}
+
+
+def test_view_umap_missing_404(client, eid):
+    r = client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token", "projection": "umap"})
+    assert r.status_code == 404 and "No UMAP layout yet." in r.json()["detail"]
+    assert client.get(f"/api/experiments/{eid}").json()["umap"] == {"token": False, "run": False}
+
+
+def test_view_bad_projection_400(client, eid):
+    r = client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token", "projection": "tsne"})
+    assert r.status_code == 400
+
+
+def test_post_umap_without_cuml_400(client, eid, monkeypatch):
+    from latent_views import umap_layout
+    monkeypatch.setattr(umap_layout, "available", lambda: False)
+    r = client.post(f"/api/experiments/{eid}/umap")
+    assert r.status_code == 400 and r.json()["detail"] == "UMAP needs the umap extra: uv sync --extra umap"
+    assert client.post("/api/experiments/nope/umap").status_code == 404
+
+
+def test_post_umap_runs_job(setup, fake_umap):
+    client, store, eid = setup
+    r = client.post(f"/api/experiments/{eid}/umap")
+    assert r.status_code == 200
+    s = wait_idle(client)
+    assert s["error"] is None and s["eid"] == eid and s["done"] == s["total"] == 8
+    assert client.get(f"/api/experiments/{eid}").json()["umap"] == {"token": True, "run": True}
+    assert client.get(f"/api/experiments/{eid}").json()["meta"]["status"] == "done"
+
+
+def test_post_umap_busy_409(tmp_path, monkeypatch, fake_umap):
+    gate = threading.Event()
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture(gate))
+    client = TestClient(server.make_app(stub_rt(), Store(tmp_path / "d")))
+    eid = client.post("/api/experiments", json=small_spec()).json()["id"]
+    assert client.post(f"/api/experiments/{eid}/umap").status_code in (409,)  # not done / busy
+    gate.set()
+    wait_idle(client)
+
+
+def test_capture_job_runs_umap_when_available(tmp_path, monkeypatch, fake_umap):
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture())
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec()).json()["id"]
+    assert wait_idle(client)["error"] is None
+    assert client.get(f"/api/experiments/{eid}").json()["umap"]["token"] is True
+    assert client.get(f"/api/experiments/{eid}/view",
+                      params={"layer": 1, "mode": "token", "projection": "umap"}).status_code == 200
+
+
+def test_capture_job_without_cuml_finishes_done(tmp_path, monkeypatch):
+    from latent_views import umap_layout
+    monkeypatch.setattr(umap_layout, "available", lambda: False)
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture())
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec()).json()["id"]
+    assert wait_idle(client)["error"] is None
+    m = client.get(f"/api/experiments/{eid}").json()
+    assert m["meta"]["status"] == "done" and m["umap"] == {"token": False, "run": False}
+
+
+def test_umap_failure_in_capture_job_keeps_done(tmp_path, monkeypatch, fake_umap):
+    def boom(X, init):
+        raise RuntimeError("out of memory")
+    monkeypatch.setattr(fake_umap, "_fit", boom)
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture())
+    client = TestClient(server.make_app(stub_rt(), Store(tmp_path / "d")))
+    eid = client.post("/api/experiments", json=small_spec()).json()["id"]
+    assert wait_idle(client)["error"] == "UMAP failed: out of memory"
+    m = client.get(f"/api/experiments/{eid}").json()
+    assert m["meta"]["status"] == "done" and not m["meta"].get("error")
+
+
+def test_info_reports_umap(client, monkeypatch):
+    from latent_views import umap_layout
+    monkeypatch.setattr(umap_layout, "available", lambda: True)
+    assert client.get("/api/info").json()["umap"] is True
+    monkeypatch.setattr(umap_layout, "available", lambda: False)
+    assert client.get("/api/info").json()["umap"] is False

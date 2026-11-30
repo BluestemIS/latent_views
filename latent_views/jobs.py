@@ -14,7 +14,7 @@ from typing import Literal
 
 import numpy as np
 
-from latent_views import sources
+from latent_views import sources, umap_layout
 from latent_views.analysis import analyse
 from latent_views.capture import capture_experiment, d_model, n_points
 from latent_views.dataset import Dataset
@@ -22,9 +22,10 @@ from latent_views.discovery import discover
 from latent_views.replay import replay_experiment, replay_spec
 from latent_views.store import ExperimentSpec, Store
 
-Stage = Literal["capture", "analysis", "discovery", "sources"]
+Stage = Literal["capture", "analysis", "discovery", "umap", "sources"]
 DEFAULT_KS = (8, 16, 32)
 DISCOVERY_FAILED = "Discovery failed: "
+UMAP_FAILED = "UMAP failed: "
 
 
 class JobBusy(Exception):
@@ -81,6 +82,13 @@ class Jobs:
             self._check_idle()
             spec = self.store.spec(eid)
             self._launch(eid, spec, "discovery", lambda: self._discover(eid, variant, tuple(ks)))
+
+    def start_umap(self, eid: str) -> None:
+        """Compute the UMAP layouts of a done experiment (its status is left as it is)."""
+        with self._guard:
+            self._check_idle()
+            spec = self.store.spec(eid)
+            self._launch(eid, spec, "umap", lambda: self._umap(eid, Dataset.open(self.store, eid)))
 
     def start_sources(self, eid: str, finding: sources.Finding, members: np.ndarray,
                       what: Literal["direct", "ablate"], top: int = 20) -> None:
@@ -158,8 +166,26 @@ class Jobs:
             self.store.set_status(eid, "failed", str(e) or type(e).__name__)
             raise
         self.store.set_status(eid, "done")
+        failure = None
         if spec.type == "discovery" or replay_of is not None:
-            self._run_discovery(eid, ds, "token", DEFAULT_KS)
+            try:
+                self._run_discovery(eid, ds, "token", DEFAULT_KS)
+            except Exception as e:  # the map is usable without discovery: still lay it out
+                failure = e
+        if umap_layout.available():
+            try:
+                self._umap(eid, ds)
+            except Exception as e:
+                failure = failure or e
+        if failure is not None:
+            raise failure
+
+    def _umap(self, eid: str, ds: Dataset) -> None:
+        """UMAP layouts of a done experiment. A failure keeps it `done` and only reaches the job status."""
+        try:
+            umap_layout.compute_layouts(ds, self.store, eid, progress=self._stage("umap"))
+        except Exception as e:
+            raise RuntimeError(f"{UMAP_FAILED}{str(e) or type(e).__name__}") from e
 
     def _discover(self, eid: str, variant: Literal["token", "smooth"], ks: tuple[int, ...]) -> None:
         self._run_discovery(eid, Dataset.open(self.store, eid), variant, ks)
