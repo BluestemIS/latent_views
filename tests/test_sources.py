@@ -1,0 +1,118 @@
+import numpy as np
+import pytest
+
+from latent_views.dataset import Dataset
+from latent_views.sources import (Finding, FindingError, finding_size, load, resolve, run_ids, save, select_runs,
+                                  spans_hash)
+
+
+def test_resolve_set_and_label(synthetic_store):
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    f, m = resolve(ds, store, eid, "set", 3, name="A")
+    assert f.key() == "set-L3-a"
+    assert np.array_equal(m, np.flatnonzero((ds.tokens.set == 0) & ds.generated()))
+    store.save_labels(eid, [{"name": "first", "spans": [[0, 3, 5], [1, 0, 4]]}])
+    ds = Dataset.open(store, eid)
+    f, m = resolve(ds, store, eid, "label", 3, name="first")
+    t = ds.tokens
+    assert set(zip(t.run[m].tolist(), t.pos[m].tolist())) == {(0, 3), (0, 4), (0, 5), (1, 3), (1, 4)}
+
+
+def test_resolve_rejects(discovery_store):
+    store, eid = discovery_store
+    ds = Dataset.open(store, eid)
+    cases = [dict(kind="set", layer=0, name="A"), dict(kind="set", layer=ds.n_points, name="A"),
+             dict(kind="set", layer=1, name="Z"), dict(kind="label", layer=1, name="nope"),
+             dict(kind="cluster", layer=1, variant="token", k=8, cluster=999),
+             dict(kind="cluster", layer=1, variant="token", k=32, cluster=0)]
+    for c in cases:
+        with pytest.raises(FindingError) as e:
+            resolve(ds, store, eid, **c)
+        assert str(e.value).endswith(".")
+    assert "embedding" in str(pytest.raises(FindingError, resolve, ds, store, eid, "set", 0, name="A").value)
+    import json
+    layers = json.loads((store.cache_dir(eid) / "discovery-token-k8.json").read_text())["layers"]
+    bad = [(L, c["id"]) for L, cs in enumerate(layers) if L >= 1 for c in cs if not c["stable"]]
+    if bad:
+        with pytest.raises(FindingError, match="stable"):
+            resolve(ds, store, eid, "cluster", bad[0][0], variant="token", k=8, cluster=bad[0][1])
+
+
+def test_resolve_cluster(discovery_store):
+    import json
+    store, eid = discovery_store
+    ds = Dataset.open(store, eid)
+    layers = json.loads((store.cache_dir(eid) / "discovery-token-k8.json").read_text())["layers"]
+    found = [(L, c) for L, cs in enumerate(layers) if L >= 1 for c in cs if c["stable"]]
+    assert found
+    L, c = found[0]
+    f, m = resolve(ds, store, eid, "cluster", L, variant="token", k=8, cluster=c["id"])
+    assert m.tolist() == sorted(c["members"])
+    assert f.key() == f"cluster-token-k8-L{L}-c{c['id']}"
+
+
+def test_label_key_changes_with_spans():
+    a = {"name": "x", "spans": [[0, 1, 2]]}
+    b = {"name": "x", "spans": [[0, 1, 3]]}
+    fa, fb = (Finding("label", 2, "x", spans_hash=spans_hash(d)) for d in (a, b))
+    assert fa.key() != fb.key()
+    assert spans_hash({"spans": [[1, 0, 1], [0, 0, 1]]}) == spans_hash({"spans": [[0, 0, 1], [1, 0, 1]]})
+    assert Finding.from_dict(fa.to_dict()) == fa
+
+
+def test_finding_size_planted(synthetic_store):
+    store, eid, direction = synthetic_store
+    ds = Dataset.open(store, eid)
+    _, m = resolve(ds, store, eid, "set", 3, name="A")
+    u, F = finding_size(ds, store, m, 3)
+    assert abs(u @ direction) > 0.95 and u @ direction > 0
+    assert F > 1
+    assert abs(np.linalg.norm(u) - 1) < 1e-9
+
+
+def test_select_runs_members_first(synthetic_store):
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    _, m = resolve(ds, store, eid, "set", 3, name="A")
+    member_runs = set(np.unique(ds.tokens.run[m]).tolist())
+    assert len(member_runs) == 8
+    small = select_runs(ds, m, cap=3)
+    assert len(small) == 3 and set(small.tolist()) <= member_runs
+    assert np.array_equal(small, select_runs(ds, m, cap=3))
+    big = select_runs(ds, m, cap=12)
+    assert len(big) == 12 and set(big[:8].tolist()) == member_runs and not set(big[8:].tolist()) & member_runs
+    assert len(select_runs(ds, m)) == 16
+
+
+def test_select_runs_pooled(make_experiment, tmp_path):
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    pid, _ = make_experiment(store, name="pooled", seed=1)
+    eid, _ = make_experiment(store, name="main", pool=[pid], sets={"A": ["q0", "q1"], "B": ["q0", "q1"]}, seed=2)
+    ds = Dataset.open(store, eid)
+    assert ds.sources == [eid, pid]
+    mask = (ds.tokens.source == 1) & ds.generated() & (ds.tokens.set == 2)  # pooled source's set A
+    m = np.flatnonzero(mask)
+    runs = select_runs(ds, m, cap=8)
+    assert set(runs.tolist()) == set(np.unique(ds.tokens.run[m]).tolist())
+    assert all(ds.tokens.source[ds.tokens.run == r][0] == 1 for r in runs)
+    # run ids of a pooled run equal the ids in its own source
+    own = store.tokens(pid)
+    r = int(runs[0])
+    local = r - int(ds.tokens.run[ds.tokens.source == 1].min())
+    sel = np.flatnonzero(own.run == local)
+    expect = own.token_id[sel[np.argsort(own.pos[sel])]].tolist()
+    assert run_ids(ds, store, r) == expect and len(expect) == 9
+
+
+def test_save_load_roundtrip(tmp_path, make_experiment):
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    eid, _ = make_experiment(store)
+    f = Finding("set", 3, "A")
+    assert load(store, eid, f.key()) is None
+    save(store, eid, f, {"F": 1.5, "rows": [1, 2]})
+    got = load(store, eid, f.key())
+    assert got["F"] == 1.5 and got["rows"] == [1, 2] and Finding.from_dict(got["finding"]) == f
+    assert (store.cache_dir(eid) / "sources-set-L3-a.json").exists()
