@@ -37,6 +37,29 @@ def d_model(rt) -> int:
     return getattr(cfg, "text_config", cfg).hidden_size
 
 
+REPLACEMENT = "\ufffd"
+WINDOW = 8  # tokens of context decoded before each token: more than a character ever spans
+
+
+def token_texts(tok, ids: list[int]) -> list[str]:
+    """The text each token adds to the decoded sequence. A character whose bytes are split over several tokens (an
+    emoji, many CJK characters) belongs to the token that completes it; the tokens before it get "" (decoding them
+    alone would give the replacement character). The texts join to the decoded sequence."""
+    out = []
+    for i in range(len(ids)):
+        j = max(0, i - WINDOW)
+        before = tok.decode(ids[j:i]).rstrip(REPLACEMENT)  # an unfinished character at the end is not text yet
+        with_it = tok.decode(ids[j:i + 1])
+        if with_it.startswith(before):
+            text = with_it[len(before):]
+        else:  # decoding is not prefix-stable here (rare): fall back to the token alone
+            text = tok.decode([ids[i]])
+        if text.endswith(REPLACEMENT) and i < len(ids) - 1:
+            text = text.rstrip(REPLACEMENT)  # unfinished: the token that completes the character carries it
+        out.append(text)
+    return out
+
+
 def stop_ids(tok) -> set[int]:
     ids = {tok.eos_token_id}
     for t in ("<|im_end|>", "<|endoftext|>"):
@@ -144,7 +167,8 @@ def capture_experiment(rt, store: Store, eid: str, progress: Callable[[int, int]
                 caps = generate_batch(rt, [r[3] for r in batch], spec.max_new_tokens, spec.temperature, generator)
                 for j, ((si, pi, k, _), cap) in enumerate(zip(batch, caps)):
                     run = start + j
-                    rows = [TokenRow(run, si, pi, k, i, i < cap.n_prompt, t, rt.tok.decode([t]),
+                    texts = token_texts(rt.tok, cap.token_ids)
+                    rows = [TokenRow(run, si, pi, k, i, i < cap.n_prompt, t, texts[i],
                                      float("nan") if i < cap.n_prompt else cap.probs[i - cap.n_prompt])
                             for i, t in enumerate(cap.token_ids)]
                     w.append(rows, cap.states)

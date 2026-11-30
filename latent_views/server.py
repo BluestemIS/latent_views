@@ -26,7 +26,7 @@ from llm_common.runtime import DEFAULT_MODEL, MODELS
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from latent_views.analysis import direction, divergence, label_scores, layer_view, load_view, save_view
-from latent_views.capture import d_model, n_points
+from latent_views.capture import REPLACEMENT, d_model, n_points, token_texts
 from latent_views.dataset import Dataset, DatasetError
 from latent_views.discovery import retag
 from latent_views.experiments import estimate_tokens, format_prompt, starters, validate
@@ -36,6 +36,8 @@ from latent_views.store import RESERVE_BYTES, ExperimentSpec, Store, disk_estima
 STATIC = Path(__file__).parent / "static"
 COMPUTE_WAIT = 30  # seconds a request waits for the GPU held by another request before answering 409
 DISCOVERY_CACHE = 4  # parsed discovery files kept in memory
+DATASET_CACHE = 8  # opened experiments (token tables) kept in memory, least recently used dropped first
+DIRECTION_CACHE = 64  # behavior directions (one per experiment and layer, d_model floats each)
 MAX_K = 256
 DISCOVERY_FILE = re.compile(r"^discovery-(token|smooth)-k(\d+)\.json$")
 
@@ -136,8 +138,8 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     jobs = jobs or Jobs(rt, store)
     store.mark_interrupted()
     P, D = n_points(rt), d_model(rt)
-    datasets: dict[str, Dataset] = {}  # token tables only: never call .layer on these (it keeps a float32 copy)
-    directions: dict[tuple[str, int], tuple[np.ndarray, float]] = {}
+    datasets: OrderedDict[str, Dataset] = OrderedDict()  # token tables only: never call .layer on these
+    directions: OrderedDict[tuple[str, int], tuple[np.ndarray, float]] = OrderedDict()
     discovery_cache: OrderedDict[tuple[str, str, int], tuple[int, dict, list[dict]]] = OrderedDict()
     gens: dict[str, int] = {}  # bumped when an experiment's labels change (its cached label scores go stale); a
     # label-score compute that started before a bump does not save its (stale) result. Entries are never removed (a
@@ -169,11 +171,31 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         require_done(eid)
         with state:
             ds = datasets.get(eid)
+            if ds is not None:
+                datasets.move_to_end(eid)
         if ds is None:
             ds = fresh(eid)
+            repair_texts(ds)
             with state:
                 ds = datasets.setdefault(eid, ds)
+                datasets.move_to_end(eid)
+                while len(datasets) > DATASET_CACHE:
+                    datasets.popitem(last=False)
         return ds
+
+    def repair_texts(ds: Dataset) -> None:
+        """Experiments captured before token_texts decoded each token alone, so a character split over tokens shows
+        as replacement characters: rebuild those runs' texts from their token ids (in memory; the store is not
+        changed). Needs the real tokenizer; a stub runtime has none."""
+        if not hasattr(getattr(rt, "tok", None), "decode"):
+            return
+        t = ds.tokens
+        bad = {int(t.run[i]) for i, x in enumerate(t.text) if REPLACEMENT in x}
+        for run in bad:
+            rows = np.flatnonzero(t.run == run)
+            rows = rows[np.argsort(t.pos[rows], kind="stable")]
+            for r, x in zip(rows, token_texts(rt.tok, t.token_id[rows].tolist())):
+                t.text[r] = x
 
     def fresh(eid: str) -> Dataset:
         try:
@@ -494,12 +516,16 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         if layer is not None and len(ds.sets) == 2:
             with state:
                 d = directions.get((eid, layer))
+                if d is not None:
+                    directions.move_to_end((eid, layer))
             if d is None:
-                X = np.concatenate([store.layer(sid, layer) for sid in ds.sources])  # float16, no float32 copy
+                X = np.concatenate([store.layer(sid, layer) for sid in ds.sources])  # a float16 copy of the layer
                 gen = ds.generated()
                 d = direction(X[gen], t.set[gen] == 0)
                 with state:
                     directions[(eid, layer)] = d
+                    while len(directions) > DIRECTION_CACHE:
+                        directions.popitem(last=False)
             unit, mid = d
             src = int(t.source[rows[0]])  # a run's rows are contiguous, in one source
             start = int(np.searchsorted(t.source, src))

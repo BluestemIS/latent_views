@@ -586,3 +586,47 @@ def test_delete_refused_while_pooled(setup, make_experiment):
     assert client.delete(f"/api/experiments/{a}").status_code == 200
     assert client.delete(f"/api/experiments/{b}").status_code == 200
     assert client.delete(f"/api/experiments/{eid}").status_code == 200
+
+
+def test_dataset_cache_is_bounded(tmp_path, make_experiment, monkeypatch):
+    # with room for one experiment, opening A, B, then A again reads A from disk twice (least recently used dropped)
+    store = Store(tmp_path / "d")
+    a, _ = make_experiment(store, name="a")
+    b, _ = make_experiment(store, name="b", seed=1)
+    monkeypatch.setattr(server, "DATASET_CACHE", 1)
+    opened = []
+    real = server.Dataset.open
+    monkeypatch.setattr(server.Dataset, "open", staticmethod(lambda st, eid, **kw: opened.append(eid) or real(st, eid, **kw)))
+    client = TestClient(server.make_app(stub_rt(), store))
+    for eid in (a, a, b, a):
+        assert client.get(f"/api/experiments/{eid}/tokens-at", params={"pos": 0}).status_code == 200
+    assert opened == [a, b, a]
+
+
+class ByteTok:
+    """A byte-level tokenizer for tests: id 1000 + b is the byte b; any other id is "t<id>"."""
+    def decode(self, ids):
+        return b"".join(bytes([i - 1000]) if 1000 <= i < 1256 else f"t{i}".encode() for i in ids).decode(
+            "utf-8", errors="replace")
+
+    def apply_chat_template(self, *a, **kw):
+        return stub_template(*a, **kw)
+
+
+def test_split_characters_repaired_on_open(tmp_path, make_experiment):
+    # an experiment captured before token_texts: run 0's first four generated tokens are the four bytes of 🎉, each
+    # stored as decoded alone ("�"). Opened with a real tokenizer, the emoji sits whole on the fourth token
+    store = Store(tmp_path / "d")
+    eid, _ = make_experiment(store)
+    path = store.root / eid / "tokens.jsonl"
+    lines = [json.loads(x) for x in path.read_text().splitlines()]
+    gen0 = [d for d in lines if d["run"] == 0 and not d["is_prompt"]][:4]
+    for d, b in zip(gen0, "🎉".encode()):
+        d["token_id"], d["text"] = 1000 + b, "�"
+    path.write_text("".join(json.dumps(d) + "\n" for d in lines))
+    rt = stub_rt()
+    rt.tok = ByteTok()
+    client = TestClient(server.make_app(rt, store))
+    texts = [x["text"] for x in client.get(f"/api/experiments/{eid}/runs/0").json()["tokens"] if not x["is_prompt"]]
+    assert texts[:4] == ["", "", "", "🎉"] and "�" not in "".join(texts)
+    assert "\ufffd" in "".join(json.loads(x)["text"] for x in path.read_text().splitlines())  # store untouched
