@@ -6,7 +6,9 @@
 
 const $ = (s) => document.querySelector(s);
 const KS = [8, 16, 32];
-const N_COLORS = 8; // --c1..--c8: the first 8 stable clusters of a layer; the rest share --c-more
+const N_COLORS = 8; // --c1..--c8: the first 8 stable clusters of a layer; the rest share --c-more (brown)
+// the same slots as fixed hex (light theme), for label colors, which must not depend on the theme
+const LABEL_HEX = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647', '#8c564b'];
 const PASSAGES_SHOWN = 3;
 const FETCH_AT_ONCE = 6;
 const TAGS = {
@@ -67,6 +69,7 @@ export function createTabs(ctx) {
     D.sel = null;
     D.showAll.clear();
     $('#div-tokens').replaceChildren();
+    drawHeatmap(); // the last experiment's heatmap must not stay on screen (or answer hovers)
     show(S.tab);
   }
 
@@ -91,6 +94,7 @@ export function createTabs(ctx) {
     if (divEid === S.eid && divergence) { note.textContent = ''; drawHeatmap(); return; }
     const seq = ++divSeq, eid = S.eid;
     note.textContent = 'Computing the divergence…';
+    drawHeatmap();
     try {
       const d = await api(`api/experiments/${enc()}/divergence`);
       if (seq !== divSeq || eid !== S.eid) return;
@@ -204,7 +208,7 @@ export function createTabs(ctx) {
   const canvas = $('#div-canvas');
   canvas.addEventListener('pointermove', (e) => {
     const c = cellAt(e);
-    if (!c) { $('#tip').hidden = true; return; }
+    if (!c || !divergence || divEid !== S.eid) { $('#tip').hidden = true; return; }
     const v = divergence[c.layer][c.pos];
     tip(`${layerName(c.layer)} · pos ${c.pos} · ${v == null ? 'no value: fewer than 2 runs of a set reach this ' +
       'position' : `divergence ${v.toFixed(2)}`}`, e);
@@ -212,21 +216,29 @@ export function createTabs(ctx) {
   canvas.addEventListener('pointerleave', () => { $('#tip').hidden = true; });
   canvas.addEventListener('click', (e) => {
     const c = cellAt(e);
-    if (!c) return;
+    if (!c || !divergence || divEid !== S.eid) return;
     divCell = c;
     drawHeatmap();
+    ctx.setLayer(c.layer); // the map follows; the tab stays here
     listTokensAt(c);
-    show('map');
-    ctx.setLayer(c.layer);
   });
   new ResizeObserver(() => { if (S.tab === 'divergence') drawHeatmap(); }).observe($('#div-wrap'));
+
+  function tokensHead(c) {
+    const head = el('div', 'div-at');
+    const open = el('button', 'secondary mini', `Open map at ${layerName(c.layer)}`);
+    open.type = 'button';
+    open.id = 'div-open-map';
+    open.addEventListener('click', () => { ctx.setLayer(c.layer); show('map'); });
+    head.append(el('b', null, `Tokens at pos ${c.pos}, ${layerName(c.layer)}`), open);
+    return head;
+  }
 
   // the token at generated position c.pos of every run, grouped by set
   async function listTokensAt(c) {
     const box = $('#div-tokens'), seq = ++tokSeq, eid = S.eid;
     const runs = S.detail.runs;
-    box.replaceChildren(el('p', 'div-at', `Tokens at pos ${c.pos} (the map was opened at ${layerName(c.layer)})`),
-      el('p', 'muted small', 'Loading the runs…'));
+    box.replaceChildren(tokensHead(c), el('p', 'muted small', 'Loading the runs…'));
     const out = new Array(runs.length);
     let next = 0;
     const worker = async () => {
@@ -237,7 +249,7 @@ export function createTabs(ctx) {
     };
     await Promise.all(Array.from({ length: FETCH_AT_ONCE }, worker));
     if (seq !== tokSeq || eid !== S.eid) return;
-    box.replaceChildren(el('p', 'div-at', `Tokens at pos ${c.pos} (the map was opened at ${layerName(c.layer)})`));
+    box.replaceChildren(tokensHead(c));
     const sets = [...new Set(runs.map((r) => r.set))].sort((a, b) => a - b);
     for (const si of sets) {
       const h = el('h4');
@@ -289,24 +301,35 @@ export function createTabs(ctx) {
   const shownDoc = () => docs.get(docKey())?.v ?? null;
 
   // a stable cluster's color at its layer: by its order among that layer's stable clusters (ids are by size)
+  const clusterSlot = (doc, layer, id) => stableAt(doc, layer).findIndex((c) => c.id === id);
   function clusterHex(doc, layer, id) {
-    const i = stableAt(doc, layer).findIndex((c) => c.id === id);
+    const i = clusterSlot(doc, layer, id);
     return i < 0 ? null : css(i < N_COLORS ? `--c${i + 1}` : '--c-more');
+  }
+
+  // what "color by: cluster" shows beyond the legend: how many stable clusters share the 9th color
+  function clusterNote() {
+    const n = colorCache?.shared ?? 0;
+    return n ? ` The ${n} stable clusters after the 8th share brown.` : '';
   }
 
   // view row -> rgb for "color by: cluster" at the map's layer, or null until the document and members are here
   // (they are fetched, and the map redrawn, when they arrive). Run mode: a run takes the cluster holding at least
   // half of its generated tokens.
-  let colorCache = null;
+  let colorCache = null, colorWait = null; // colorWait: the key a redraw is already pending for
   function clusterColors() {
     if (!have() || !done()) return null;
     const layer = S.layer, key = `${docKey()}:${layer}:${S.mode}`;
     if (colorCache?.key === key) return colorCache.map;
     const ed = docEntry(), em = membersEntry(layer), doc = ed.v, mem = em.v;
     if (!doc || !mem) {
-      Promise.all([ed.p, em.p]).then(() => {
-        if (S.colorBy === 'cluster' && `${docKey()}:${S.layer}:${S.mode}` === key) ctx.draw();
-      }, (e) => { $('#color-note').textContent = e.message; });
+      if (colorWait !== key) {
+        colorWait = key;
+        Promise.all([ed.p, em.p]).then(() => {
+          if (colorWait === key) colorWait = null;
+          if (S.colorBy === 'cluster' && `${docKey()}:${S.layer}:${S.mode}` === key) ctx.draw();
+        }, (e) => { if (colorWait === key) colorWait = null; $('#color-note').textContent = e.message; });
+      }
       return null;
     }
     const grey = hexRgb(css('--muted')), map = new Map();
@@ -329,7 +352,8 @@ export function createTabs(ctx) {
         map.set(run, n >= 0.5 * S.runById.get(run).n_generated ? (stable.get(id) ?? grey) : grey);
       }
     }
-    colorCache = { key, map };
+    colorCache = { key, map, shared: Math.max(0, stable.size - N_COLORS) };
+    ctx.renderControls(); // the note names the shared color
     return map;
   }
 
@@ -365,7 +389,7 @@ export function createTabs(ctx) {
     if (!done()) {
       D.status = 'error';
       D.error = 'This experiment is not done, so it has no discovery.';
-    } else if (D.running) {
+    } else if (D.running && D.runEid === S.eid) {
       D.status = 'running';
     } else if (!have()) {
       D.status = 'missing';
@@ -652,7 +676,7 @@ export function createTabs(ctx) {
     const toks = el('div', 'chips');
     for (const [text, lift, n] of c.top_tokens || []) {
       const chip = el('span', 'chip');
-      chip.append(el('span', 'tok', vis(text)), el('span', 'muted', ` ×${lift.toFixed(1)}`));
+      chip.append(el('span', 'tok', vis(text)), el('span', 'muted', ` ×${lift.toFixed(1)} · ${n}`));
       chip.title = `${n} times in the cluster; ${lift.toFixed(2)} times as frequent as in all generated tokens`;
       toks.appendChild(chip);
     }
@@ -696,7 +720,8 @@ export function createTabs(ctx) {
     showBtn.addEventListener('click', () => showOnMap(layer, c));
     const save = el('button', 'secondary mini', 'Save as label');
     save.type = 'button';
-    save.addEventListener('click', () => saveAsLabel(layer, c, hex));
+    const labelHex = LABEL_HEX[Math.min(clusterSlot(doc, layer, c.id), N_COLORS)];
+    save.addEventListener('click', () => saveAsLabel(layer, c, labelHex));
     const err = el('span', 'note small');
     acts.append(showBtn, save, err);
     li.appendChild(acts);
@@ -751,11 +776,10 @@ export function createTabs(ctx) {
     const err = document.querySelector(`#clusters li.cluster[data-id="${c.id}"] .c-acts .note`);
     const rows = await membersOf(layer, c, err);
     if (!rows) return;
-    const toHex = (h) => (/^#[0-9a-f]{6}$/i.test(h) ? h.toLowerCase() : undefined);
     ctx.openLabelDialog(ctx.spansOfRows(rows, false), {
-      name: `${layerName(layer).split(' ')[0]} cluster ${c.id} (${S.disc.variant}, k ${S.disc.k})`, color: toHex(hex),
+      name: `${layerName(layer).split(' ')[0]} cluster ${c.id} (${S.disc.variant}, k ${S.disc.k})`, color: hex,
     });
   }
 
-  return { show, experimentOpened, layerChanged, labelsChanged, jobStatus, clusterColors };
+  return { show, experimentOpened, layerChanged, labelsChanged, jobStatus, clusterColors, clusterNote };
 }

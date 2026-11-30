@@ -549,16 +549,17 @@ def test_divergence_tab(browser, app):
         assert (layer, pos) == (3, 4)
         value = pg.evaluate("window.__lv.divergence[3][4]")
         assert f"{value:.2f}" in tip
-        pg.mouse.click(x, y)
-        tab_active(pg, "map")
+        pg.mouse.click(x, y)  # the tab stays; the map's layer follows; the tokens at that position are listed
         pg.wait_for_function("window.__lv.layer === 3")
-        view_shown(pg)
-        assert pg.input_value("#layer") == "3"
-        pg.click("#tab-divergence")  # the tokens at that position, one per run of each set
-        pg.wait_for_function("document.querySelectorAll('#div-tokens li').length === 16")
+        assert pg.evaluate("window.__lv.tab") == "divergence" and pg.is_visible("#div-canvas")
+        pg.wait_for_function("document.querySelectorAll('#div-tokens li').length === 16")  # one per run
         text = pg.inner_text("#div-tokens")
         assert "pos 4" in text and "t7" in text  # generated position 4 is token 7 of a run (3 prompt tokens)
         assert pg.locator("#div-tokens h4").count() == 2  # one group per set
+        pg.click("#div-open-map")
+        tab_active(pg, "map")
+        view_shown(pg)
+        assert pg.input_value("#layer") == "3" and pg.evaluate("window.__lv.view.layer") == 3
     check(browser, app, act)
 
 
@@ -591,10 +592,53 @@ def test_divergence_null_cells(browser, make_experiment, tmp_path):
     check(browser, app, act)
 
 
+def test_divergence_switch_experiment(browser, make_experiment, tmp_path):
+    """Opening another experiment while the Divergence tab shows clears the old heatmap at once: hovering where it
+    was, while the new one loads, raises nothing and shows no tooltip."""
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    first, _ = make_experiment(store, name="first", seed=1)
+    second, _ = make_experiment(store, name="second", seed=2)
+    app = server.make_app(stub_rt(), store)
+    slow = {"on": False}
+
+    @app.middleware("http")
+    async def delay_divergence(request, call_next):
+        if slow["on"] and request.url.path.endswith("/divergence"):
+            await asyncio.sleep(1.0)
+        return await call_next(request)
+
+    def act(pg, url, w):
+        slow["on"] = False
+        pg.goto(url)
+        pg.select_option("#experiment", first)
+        view_shown(pg)
+        pg.click("#tab-divergence")
+        pg.wait_for_function("window.__lv.divGeom")
+        box = pg.locator("#div-canvas").bounding_box()
+        g = pg.evaluate("window.__lv.divGeom")
+        x, y = box["x"] + g["x0"] + 1.5 * g["cw"], box["y"] + g["y0"] + 1.5 * g["ch"]
+        slow["on"] = True
+        pg.select_option("#experiment", second)
+        pg.wait_for_function("id => window.__lv.eid === id", arg=second)
+        assert pg.evaluate("window.__lv.divGeom") is None  # the old heatmap is gone
+        pg.mouse.move(x, y)
+        pg.mouse.move(x + 3, y + 3)
+        pg.mouse.click(x + 3, y + 3)
+        assert pg.is_hidden("#tip")
+        assert pg.evaluate("window.__lv.tab") == "divergence"
+        pg.wait_for_function("window.__lv.divGeom", timeout=10000)  # the new one arrives
+        slow["on"] = False
+    check(browser, app, act)
+
+
 @pytest.fixture
 def app_with_discovery(discovery_store):
     store, eid = discovery_store
     return server.make_app(stub_rt(), store), store, eid
+
+
+LABEL_HEX = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647', '#8c564b']
 
 
 def discovery_doc(store, eid, k=8):
@@ -625,6 +669,8 @@ def test_discovery_tab(browser, app_with_discovery):
         item = pg.locator(f"#clusters li.cluster[data-id='{c['id']}']")
         text = item.inner_text()
         assert c["top_tokens"][0][0] in text and c["tag"] in text and str(c["size"]) in text
+        tok, lift, n = c["top_tokens"][0]
+        assert f"×{lift:.1f} · {n}" in item.locator(".chip").first.inner_text()  # lift and count
         assert item.locator(".passage").count() >= 1 and item.locator(".passage .hit").count() >= 1
         item.locator("button:has-text('Save as label')").click()
         pg.wait_for_selector("#label-dialog[open]")
@@ -632,7 +678,8 @@ def test_discovery_tab(browser, app_with_discovery):
         pg.click("#ld-save")
         pg.wait_for_selector("#label-dialog", state="hidden")
         labels = get_labels(pg, url, eid)
-        assert len(labels) == 1 and labels[0]["color"].startswith("#") and len(labels[0]["color"]) == 7
+        slot = [x["id"] for x in at_layer].index(c["id"])  # its map color slot, as fixed hex in any theme
+        assert len(labels) == 1 and labels[0]["color"] == LABEL_HEX[min(slot, 8)]
         assert sum(e - s + 1 for _, s, e in labels[0]["spans"]) == c["size"]  # every member token row
         item = pg.locator(f"#clusters li.cluster[data-id='{c['id']}']")
         assert "as of the last discovery run" in pg.inner_text("#discovery")
@@ -641,13 +688,16 @@ def test_discovery_tab(browser, app_with_discovery):
         pg.wait_for_function(f"window.__lv.layer === {L} && window.__lv.marked.length === {c['size']}")
         view_shown(pg)
         pg.click("#tab-discovery")  # k 32 has not run: run it from here, follow the job, then show it
+        k32 = store.cache_dir(eid) / "discovery-token-k32.json"
+        assert not k32.exists()
         pg.click("#disc-k button[data-k='32']")
-        if not (store.cache_dir(eid) / "discovery-token-k32.json").exists():
-            pg.wait_for_selector("#disc-run:visible")
-            pg.click("#disc-run")
+        pg.wait_for_selector("#disc-run:visible")
+        assert "k 32" in pg.inner_text("#disc-run")  # only the missing k is run
+        pg.click("#disc-run")
         pg.wait_for_selector("#flow rect.band, #flow .empty", timeout=20000)
-        assert (store.cache_dir(eid) / "discovery-token-k32.json").exists()
+        assert k32.exists()
         assert pg.is_hidden("#disc-run")
+        k32.unlink()  # the next viewport runs it again
     check(browser, app, act)
 
 
@@ -689,3 +739,23 @@ def test_color_by_cluster(browser, app_with_discovery):
                     assert close(got[str(r)], grey), (cid, r)  # unstable members are grey
         assert len(stable_colors) == sum(c["stable"] for c in layer)  # one color per stable cluster
     check(browser, app, act)
+
+
+def test_discovery_job_elsewhere(browser, discovery_store, make_experiment):
+    """A discovery job on one experiment does not hide another experiment's results."""
+    store, eid = discovery_store
+    other, _ = make_experiment(store, name="other", seed=11)
+    status = {"eid": other, "stage": "discovery", "done": 1, "total": 4, "error": None}
+    jobs = SimpleNamespace(busy=True, status=lambda: dict(status))
+    app = server.make_app(stub_rt(), store, jobs)
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.select_option("#experiment", other)
+        pg.wait_for_function("id => window.__lv.eid === id", arg=other)
+        pg.click("#tab-discovery")
+        pg.wait_for_function("document.getElementById('disc-status').textContent.includes('is running')")
+        pg.select_option("#experiment", eid)
+        pg.wait_for_selector("#flow rect.band")
+        assert "running" not in pg.inner_text("#disc-status")
+    check(browser, app, act, allow=("status of 409",))

@@ -517,7 +517,7 @@ function renderControls() {
   $('#color-by').value = S.colorBy;
   $('#color-note').textContent = S.colorBy === 'position' ? 'blue: first generated token → orange: last'
     : S.colorBy === 'cluster' ? 'colors: the stable clusters at this layer (as in the Discovery tab); ' +
-      'grey: not in a stable cluster, so not a finding' : '';
+      `grey: not in a stable cluster, so not a finding.${tabs.clusterNote()}` : '';
 }
 
 function renderSets() {

@@ -15,7 +15,7 @@
   --mono: "Atkinson Hyperlegible Mono", ui-monospace, monospace;
   /* stable clusters on the map (fixed order; the 9th and later share --c-more), and the discovery tags */
   --c1: #257de0; --c2: #f47230; --c3: #00b894; --c4: #f2a600; --c5: #ee7fac; --c6: #008a17; --c7: #6a4ce2; --c8: #ec4647;
-  --c-more: #2b3440;
+  --c-more: #8c564b;
   --topic: #257de0; --mode: #f47230; --mixed: #00b894;
   color-scheme: light;
 }
@@ -24,7 +24,7 @@
     --paper: #151a21; --panel: #1c232c; --ink: #dce3ea; --muted: #97a3b2; --rule: #313b47;
     --s1: #3987e5; --s2: #d95926; --a: #3cc2b9; --b: #ec6aa1; --band: rgba(141, 180, 234, 0.09); --focus: #6ea4ff;
     --c1: #338ced; --c2: #e76624; --c3: #00a888; --c4: #d28e05; --c5: #e24d8b; --c6: #0aac23; --c7: #9887ef; --c8: #eb6263;
-    --c-more: #e6ebf0; --topic: #338ced; --mode: #e76624; --mixed: #00a888;
+    --c-more: #c49c94; --topic: #338ced; --mode: #e76624; --mixed: #00a888;
     color-scheme: dark;
   }
 }
@@ -32,7 +32,7 @@
   --paper: #151a21; --panel: #1c232c; --ink: #dce3ea; --muted: #97a3b2; --rule: #313b47;
   --s1: #3987e5; --s2: #d95926; --a: #3cc2b9; --b: #ec6aa1; --band: rgba(141, 180, 234, 0.09); --focus: #6ea4ff;
   --c1: #338ced; --c2: #e76624; --c3: #00a888; --c4: #d28e05; --c5: #e24d8b; --c6: #0aac23; --c7: #9887ef; --c8: #eb6263;
-  --c-more: #e6ebf0; --topic: #338ced; --mode: #e76624; --mixed: #00a888;
+  --c-more: #c49c94; --topic: #338ced; --mode: #e76624; --mixed: #00a888;
   color-scheme: dark;
 }
 
@@ -246,7 +246,7 @@ button.chip { cursor: pointer; font-weight: 400; }
 .div-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
 .div-legend[hidden] { display: none; }
 .div-legend .scale { display: inline-block; width: 140px; height: 10px; border-radius: 2px; border: 1px solid var(--rule); }
-#div-tokens .div-at { font-weight: 700; font-size: 0.85rem; margin-top: 6px; }
+#div-tokens .div-at { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 0.85rem; margin-top: 6px; }
 #div-tokens h4 { display: flex; align-items: center; }
 #div-tokens li { font-size: 0.85rem; padding: 1px 0; overflow-wrap: anywhere; }
 
