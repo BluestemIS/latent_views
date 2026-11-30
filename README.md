@@ -106,6 +106,8 @@ experiment on the same model in the same data directory.
   separability).
 - **Sources:** which heads and MLPs write a finding (a set, a hand label or a stable cluster) at its layer; opened
   from "What produces this?" next to the finding. See [Sources](#sources).
+- **Similarity:** which findings point the same way at the selected layer, within the experiment or against a second
+  one on the same model. See [Similarity](#similarity).
 
 ## Reading the map honestly
 
@@ -180,6 +182,32 @@ after an ablation a second bar with its effect. Things to keep in mind:
 - "Look closer in llm_tools" copies the component and a member run's prompt, for the llm_tools view that fits its
   kind: DeltaNet memory for a linear-attention head, the head atlas for a full-attention head, minimal pairs for an
   MLP.
+
+## Similarity
+
+Which findings point the same way? At a layer L ≥ 1 the tab takes every finding of the open experiment (its stable
+discovery clusters for the Discovery tab's variant and k, its hand labels, and its sets: only the first when the
+experiment has exactly two, since the second is then roughly the first's mirror image) and compares their directions.
+Optionally "Compare with" adds the findings of a second done experiment on the same model (same layers and state
+size; not one that pools the open experiment or that it pools, since their findings would overlap). Nothing runs on
+the model: everything comes from the stored states.
+
+- **Direction.** The same as in Sources: the unit vector from the mean of all generated states to the finding's mean
+  at L, in the raw residual space. The grid shows the cosine of each pair, from -1 to 1, ordered so that similar
+  findings sit together (average-linkage clustering on 1 - cosine).
+- **Reliability.** The finding's runs are split into two random halves (seeded), and the reliability is the cosine
+  between the two halves' directions, each against the same all-generated mean. A finding in fewer than two runs has
+  none. Below 0.5 (or none) the direction is called unreliable: its row and column are faded and it never appears in
+  the surprising pairs. A high cosine with an unreliable finding says little.
+- **Surprising pairs.** Pairs where both findings are reliable and their tokens do not overlap (inside one
+  experiment, the shared tokens are under half of the smaller finding; across experiments there is no overlap to
+  test), ranked by the size of the cosine, strongly negative ones included, top 15. Pairs that overlap are
+  similar for a trivial reason.
+- **Reading a pair.** Click a cell or a pair to see both findings: size, reliability, tag, top tokens and passages,
+  and "What produces this?" for the open experiment's findings (open the other experiment for the second one's).
+
+Similar directions mean the residual stream moves the same way for both findings at this layer; it does not mean the
+same components produce them.
 
 ## First results (unsloth/Qwen3.5-2B)
 

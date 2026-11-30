@@ -1128,3 +1128,56 @@ def test_sources_tab_hidden_without_results(browser, app):
         pg.wait_for_timeout(300)
         assert pg.is_hidden("#tab-sources")
     check(browser, app, act)
+
+
+def test_similarity_tab(browser, app_with_discovery, make_experiment):
+    app, store, eid = app_with_discovery
+    other, _ = make_experiment(store, name="elsewhere", seed=5)
+    note = ("Similar directions mean the residual stream moves the same way for both findings at this layer; it does "
+            "not mean the same components produce them.")
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.fill("#layer", "3")
+        pg.dispatch_event("#layer", "input")
+        view_shown(pg)
+        pg.click("#tab-similarity")
+        tab_active(pg, "similarity")
+        pg.wait_for_selector("#sim-pairs li")
+        pg.wait_for_function("window.__lv.simGeom")
+        assert pg.is_visible("#sim-grid") and pg.locator("#sim-pairs li").count() >= 1
+        assert note in pg.inner_text("#sim-note")
+        assert "↔" in pg.inner_text("#sim-pairs li")
+        assert re.search(r": -?\d\.\d\d$", pg.inner_text("#sim-pairs li").strip())
+        names = pg.evaluate("window.__lv.simRows")
+        assert not any("elsewhere" in n for n in names)
+        opts = pg.locator("#sim-other option").all_inner_texts()
+        assert opts[0] == "Compare with: none" and "elsewhere" in opts and "synthetic" not in opts[1:]
+        pg.select_option("#sim-other", other)
+        pg.wait_for_function("window.__lv.simRows.some(n => n.includes('elsewhere'))")
+        pg.locator("#sim-pairs li button").first.click()
+        pg.wait_for_selector("#sim-pair .sim-card")
+        assert pg.locator("#sim-pair .sim-card").count() == 2
+        assert pg.locator("#sim-pair button:has-text('What produces this?')").count() + \
+            pg.locator("#sim-pair :text('open the other experiment')").count() >= 1
+        g = pg.evaluate("window.__lv.simGeom")  # click the first off-diagonal cell
+        box = pg.locator("#sim-grid").bounding_box()
+        pg.mouse.click(box["x"] + g["x0"] + 1.5 * g["cell"], box["y"] + g["y0"] + 0.5 * g["cell"])
+        assert pg.locator("#sim-pair .sim-card").count() == 2
+        pg.select_option("#sim-other", "")
+        pg.wait_for_function("!window.__lv.simRows.some(n => n.includes('elsewhere'))")
+        pg.locator("#sim-pairs li button").first.click()
+        assert pg.locator("#sim-pair button:has-text('What produces this?')").count() == 2
+        pg.locator("#sim-pair button:has-text('What produces this?')").first.click()
+        tab_active(pg, "sources")
+        pg.click("#tab-map")
+        tab_active(pg, "map")
+        pg.fill("#layer", "0")
+        pg.dispatch_event("#layer", "input")
+        pg.click("#tab-similarity")
+        tab_active(pg, "similarity")
+        pg.wait_for_function("document.getElementById('sim-status').textContent === 'Pick a layer above 0.'")
+        assert pg.is_hidden("#sim-grid")
+    check(browser, app, act, allow=("status of 409",))

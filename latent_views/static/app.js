@@ -5,6 +5,7 @@ import { renderRun } from './text.js';
 import { createForm, fmtBytes } from './form.js';
 import { createTabs } from './tabs.js';
 import { createSources } from './sources.js';
+import { createSimilarity } from './similarity.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => {
@@ -215,6 +216,7 @@ async function openExperiment(eid) {
   map.reset();
   sources.experimentOpened(); // first: it hides the Sources tab until it knows this experiment has results
   tabs.experimentOpened();
+  similarity.experimentOpened();
   if (detail.meta.status !== 'done') {
     const why = detail.meta.error ? ` (${detail.meta.error})` : '';
     map.setPoints({ coords: [], rows: [], regions: null }, [], null);
@@ -1050,6 +1052,7 @@ const tabs = createTabs({
   openLabelDialog, selectRun, draw, renderControls, setMarked, pollJob,
   sourcesButton: (body, cls) => sources.button(body, cls),
   sourcesShown: () => sources.shown(),
+  similarityShown: () => similarity.shown(),
   setLayer: (k) => setLayer(k),
   showMap: () => map.resize(),
 });
@@ -1057,6 +1060,7 @@ const sources = createSources({
   S, api, el, svg, layerName, setName, promptText, runOfTokenRow, pollJob,
   show: (name) => tabs.show(name),
 });
+const similarity = createSimilarity({ S, api, el, css, hexRgb, layerName, sourcesButton: (body, cls) => sources.button(body, cls) });
 const form = createForm({
   api,
   context: () => ({ model: S.info?.model, experiments: S.experiments, busy: jobBusy }),
@@ -1087,6 +1091,7 @@ function setLayer(k) {
   drawCurve();
   tabs.layerChanged();
   sources.layerChanged();
+  similarity.layerChanged();
   if (!S.detail || S.detail.meta.status !== 'done') return;
   loadView();
   clearTimeout(textTimer);

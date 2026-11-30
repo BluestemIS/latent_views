@@ -58,6 +58,8 @@
         title="Stable clusters of states at each layer, followed through depth">Discovery</button>
       <button id="tab-sources" type="button" role="tab" aria-selected="false" aria-controls="pane-sources" tabindex="-1"
         title="Which heads and MLPs write a finding: direct contribution, and ablation on demand" hidden>Sources</button>
+      <button id="tab-similarity" type="button" role="tab" aria-selected="false" aria-controls="pane-similarity" tabindex="-1"
+        title="Which findings point the same way at this layer" hidden>Similarity</button>
     </div>
     <div id="pane-map" class="pane" role="tabpanel" aria-labelledby="tab-map">
       <div id="map">
@@ -123,6 +125,26 @@
             <ul id="clusters" class="plain"></ul>
           </div>
         </div>
+      </div>
+    </div>
+    <div id="pane-similarity" class="pane panel" role="tabpanel" aria-labelledby="tab-similarity" hidden>
+      <div id="similarity">
+        <div class="sim-head">
+          <label for="sim-other" class="small">Compare with</label>
+          <select id="sim-other"><option value="">Compare with: none</option></select>
+          <span id="sim-layer" class="small muted"></span>
+        </div>
+        <p id="sim-note" class="small muted"></p>
+        <p id="sim-status" class="small" aria-live="polite"></p>
+        <div id="sim-grid-box" hidden>
+          <p class="small muted">Cosine of the findings' directions, from -1 (orange) to 1 (blue); faded rows and
+            columns are findings whose direction is not reliable. Click a cell to compare.</p>
+          <div id="sim-wrap"><canvas id="sim-grid" aria-label="Cosine between findings"></canvas></div>
+        </div>
+        <h4 id="sim-pairs-head" hidden>Most surprising pairs</h4>
+        <ul id="sim-pairs" class="plain"></ul>
+        <div id="sim-pair"></div>
+        <ul id="sim-notes" class="plain"></ul>
       </div>
     </div>
     <div id="pane-sources" class="pane panel" role="tabpanel" aria-labelledby="tab-sources" hidden>

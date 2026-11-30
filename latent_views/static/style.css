@@ -227,7 +227,7 @@ dialog ul.note { margin: 6px 0 0; padding-left: 1.2em; }
 #form .estimate { padding: 8px 10px; border: 1px solid var(--rule); border-radius: 6px; background: var(--panel); max-height: 9em; overflow: auto; }
 
 /* tabs over the center area */
-.tabs { display: flex; gap: 2px; margin-bottom: 8px; border-bottom: 1px solid var(--rule); }
+.tabs { display: flex; flex-wrap: wrap; gap: 2px; margin-bottom: 8px; border-bottom: 1px solid var(--rule); }
 .tabs button {
   background: none; color: var(--muted); border: 0; border-bottom: 2px solid transparent; border-radius: 0;
   padding: 4px 12px 6px; margin-bottom: -1px;
@@ -375,3 +375,20 @@ b.src-key { font: 700 0.85rem var(--mono); }
   .ptext { white-space: normal; }
   #runs .pin { opacity: 1; }
 }
+
+/* similarity */
+#similarity { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.sim-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+#sim-status:empty, #sim-note:empty { display: none; }
+#sim-wrap { width: 100%; min-width: 0; }
+#sim-grid { display: block; cursor: pointer; }
+#sim-pairs li { font-size: 0.85rem; padding: 1px 0; overflow-wrap: anywhere; }
+#sim-pairs li button.link { font-size: 0.85rem; color: var(--ink); text-align: left; }
+.sim-cos { font-weight: 700; margin: 0; overflow-wrap: anywhere; }
+.sim-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+.sim-card { min-width: 0; border: 1px solid var(--rule); border-radius: 6px; padding: 6px 10px 8px; overflow-wrap: anywhere; }
+.sim-card h4 { margin: 0 0 2px; font-size: 0.95rem; }
+.sim-card p { margin: 2px 0; }
+.sim-tokens { margin: 4px 0; }
+.sim-passage { display: block; font: 0.8rem var(--mono); margin: 2px 0; white-space: pre-wrap; }
+#sim-notes li { padding: 1px 0; }
