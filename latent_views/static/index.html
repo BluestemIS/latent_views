@@ -62,6 +62,8 @@
         title="Which heads and MLPs write a finding: direct contribution, and ablation on demand" hidden>Sources</button>
       <button id="tab-similarity" type="button" role="tab" aria-selected="false" aria-controls="pane-similarity" tabindex="-1"
         title="Which findings point the same way at this layer" hidden>Similarity</button>
+      <button id="tab-models" type="button" role="tab" aria-selected="false" aria-controls="pane-models" tabindex="-1"
+        title="Clusters of this experiment that the model replaying its text does not group" hidden>What the other model does not group</button>
     </div>
     <div id="pane-map" class="pane" role="tabpanel" aria-labelledby="tab-map">
       <div id="map">
@@ -147,6 +149,24 @@
         <ul id="sim-pairs" class="plain"></ul>
         <div id="sim-pair"></div>
         <ul id="sim-notes" class="plain"></ul>
+      </div>
+    </div>
+    <div id="pane-models" class="pane panel" role="tabpanel" aria-labelledby="tab-models" hidden>
+      <div id="models">
+        <div class="mod-head">
+          <b id="mod-title"></b>
+          <select id="mod-replay" aria-label="Replay to compare with" hidden></select>
+          <span id="mod-layer" class="small muted"></span>
+        </div>
+        <p id="mod-note" class="small muted"></p>
+        <p id="mod-status" class="small" aria-live="polite"></p>
+        <div id="mod-strip-box" hidden>
+          <p class="small muted">Per layer of this experiment: stable clusters the other model has no counterpart for
+            (orange) and ones it has (blue), by best match only. Click a layer to move the map there.</p>
+          <div id="mod-strip"></div>
+        </div>
+        <ul id="mod-list" class="plain"></ul>
+        <ul id="mod-notes" class="plain"></ul>
       </div>
     </div>
     <div id="pane-sources" class="pane panel" role="tabpanel" aria-labelledby="tab-sources" hidden>

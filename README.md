@@ -230,6 +230,32 @@ empty: the replaying model did not choose those tokens.
    estimate does not fit) the server answers with the reasons and the page shows them next to the button.
    `GET /api/experiments/{id}/replays` lists the replays of an experiment.
 
+3. Open the source experiment (on either server). When it has a done replay, the **What the other model does not
+   group** tab appears next to Similarity (a picker chooses between several replays; the newest is the default). It
+   compares, at the map's layer and the Discovery tab's variant and k, each stable cluster of the source experiment
+   with what the replaying model groups over the same tokens (both discovery files must exist). Per cluster:
+
+   - **best match**: over every layer and stable cluster of the replay, the highest Jaccard overlap of members (the
+     same tokens counted in both). From 0.5 up the verdict is **has it too**, and only the match is shown.
+   - **readability**: below that, the replay's states are tested at every layer for telling the cluster's tokens from
+     the other generated tokens, held out by prompt, with a shuffled control. This is a difference-of-means probe,
+     which is more conservative than the map's score (the map uses a fitted classifier; this one fits no weights). From 0.8 balanced
+     accuracy the verdict is **readable, not clustered**; below it, **new**. When no layer can be scored (for
+     example only one prompt, so nothing can be held out) the verdict is **not scored** and the reason is shown.
+
+   The list is ranked new first (lowest accuracy first), then not scored, readable, and has it too. The depth strip
+   above it counts, for every layer of the source, the clusters with and without a match; it uses the best match
+   only (readability for every layer is too slow), and a click moves the map to that layer.
+
+   What **new** means: no cluster of the other model overlaps this one by half, and a simple linear probe cannot
+   separate its tokens in any layer of the other model. It does not mean the other model lacks the concept: a richer
+   probe could still find it, and 0.5 and 0.8 are judgment calls, not tested thresholds. Clustering also depends on k
+   and on discovery's own randomness, so a cluster the other model "has" or "does not have" at one k can change at
+   another. Both models read exactly the same text, which is one model's own answers, so a difference can also come
+   from the text being unnatural for the replaying model. The comparison needs no model on the server: it is
+   computed from the stored states and cached until a discovery file changes
+   (`GET /api/experiments/{id}/comparison?replay=R&layer=L&variant=V&k=K`).
+
 Two servers must not run jobs on the same GPU at once; a replay holds the model like a capture does, and a delete of
 an experiment that another server is still writing is refused until it finishes.
 

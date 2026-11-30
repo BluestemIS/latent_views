@@ -1088,3 +1088,73 @@ def test_delete_source_refused_while_replay_runs(rsetup, monkeypatch):
     wait_idle(client)
     assert client.delete(f"/api/experiments/{eid}").status_code == 200  # a finished replay does not pin its source
     assert store.meta(new)["status"] == "done"
+
+
+# ---- comparison ------------------------------------------------------------------------------------------------
+
+def comparison_pair(store, eid, discover_both=True):
+    """A replay of eid (identical token table, other states, another model) with discovery in both. Returns its id."""
+    from latent_views.dataset import Dataset
+    from latent_views.discovery import discover
+    from tests.conftest import _make_experiment
+    from_other_model(store, eid)
+    rep, _ = _make_experiment(store, name="rep", seed=2)
+    doc = store._read(rep)
+    doc["spec"]["replay_of"] = eid
+    store._write(rep, doc)
+    for e in (eid, rep) if discover_both else (eid,):
+        discover(Dataset.open(store, e), store, e, ks=(8,), variant="token")
+    return rep
+
+
+def test_comparison_endpoint(setup):
+    client, store, eid = setup
+    rep = comparison_pair(store, eid)
+    r = client.get(f"/api/experiments/{eid}/comparison", params={"replay": rep, "layer": 2})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert set(d) == {"replay", "replay_model", "layer", "clusters", "strip", "notes"}
+    assert d["replay"] == rep and d["replay_model"] == MODEL and d["layer"] == 2
+    assert len(d["strip"]) == store.meta(eid)["n_points"] and isinstance(d["notes"], list)
+    src = json.loads((store.cache_dir(eid) / "discovery-token-k8.json").read_text())
+    assert len(d["clusters"]) == sum(1 for c in src["layers"][2] if c["stable"])
+    assert all(c["verdict"] in ("new", "unscored", "readable", "has") and "members" not in c for c in d["clusters"])
+
+
+def test_comparison_refusals(setup):
+    client, store, eid = setup
+    rep = comparison_pair(store, eid)
+    other = comparison_pair(store, eid, discover_both=False)
+    url = f"/api/experiments/{eid}/comparison"
+
+    def get(**kw):
+        return client.get(url, params={"replay": rep, "layer": 2, **kw})
+    for r in (get(layer=0), get(layer=99), get(replay=eid), get(replay=other), get(variant="x"), get(k=16)):
+        assert r.status_code == 400 and isinstance(r.json()["detail"], str), r.text
+    assert "above 0" in get(layer=0).json()["detail"]
+    assert "not a replay" in get(replay=eid).json()["detail"]
+    assert other in get(replay=other).json()["detail"] and "replay" in get(replay=other).json()["detail"]
+    assert eid in get(k=16).json()["detail"] and "k 16" in get(k=16).json()["detail"]
+    assert client.get("/api/experiments/nope/comparison", params={"replay": rep, "layer": 2}).status_code == 404
+    assert get(replay="nope").status_code == 404
+    # the source without discovery: the sentence names the source
+    (store.cache_dir(eid) / "discovery-token-k8.json").unlink()
+    r = get()
+    assert r.status_code == 400 and eid in r.json()["detail"]
+
+
+def test_comparison_cache_follows_discovery(setup):
+    from latent_views.dataset import Dataset
+    from latent_views.discovery import discover
+    client, store, eid = setup
+    rep = comparison_pair(store, eid)
+    p = {"replay": rep, "layer": 2}
+    a = client.get(f"/api/experiments/{eid}/comparison", params=p).json()
+    assert client.get(f"/api/experiments/{eid}/comparison", params=p).json() == a
+    path = store.cache_dir(rep) / "discovery-token-k8.json"
+    doc = json.loads(path.read_text())
+    for layer in doc["layers"]:
+        layer.clear()  # the replay has no clusters now: nothing can match
+    path.write_text(json.dumps(doc))
+    b = client.get(f"/api/experiments/{eid}/comparison", params=p).json()
+    assert b != a and all(c["verdict"] != "has" for c in b["clusters"]) and all(s["has"] == 0 for s in b["strip"])

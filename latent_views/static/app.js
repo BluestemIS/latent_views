@@ -6,6 +6,7 @@ import { createForm, fmtBytes } from './form.js';
 import { createTabs } from './tabs.js';
 import { createSources } from './sources.js';
 import { createSimilarity } from './similarity.js';
+import { createModels } from './models.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => {
@@ -217,6 +218,7 @@ async function openExperiment(eid) {
   map.reset();
   sources.experimentOpened(); // first: it hides the Sources tab until it knows this experiment has results
   similarity.experimentOpened(); // before tabs: it hides its tab for an experiment that is not done
+  models.experimentOpened(); // before tabs: it hides its tab until the experiment has a done replay
   tabs.experimentOpened();
   if (detail.meta.status !== 'done') {
     const why = detail.meta.error ? ` (${detail.meta.error})` : '';
@@ -1086,6 +1088,7 @@ const tabs = createTabs({
   sourcesButton: (body, cls) => sources.button(body, cls),
   sourcesShown: () => sources.shown(),
   similarityShown: () => similarity.shown(),
+  modelsShown: () => models.shown(),
   setLayer: (k) => setLayer(k),
   showMap: () => map.resize(),
 });
@@ -1094,6 +1097,7 @@ const sources = createSources({
   show: (name) => tabs.show(name),
 });
 const similarity = createSimilarity({ S, api, el, css, hexRgb, layerName, sourcesButton: (body, cls) => sources.button(body, cls) });
+const models = createModels({ S, api, el, show: (name) => tabs.show(name), setLayer: (k) => setLayer(k), setMarked });
 const form = createForm({
   api,
   context: () => ({ model: S.info?.model, experiments: S.experiments, busy: jobBusy }),
@@ -1125,6 +1129,7 @@ function setLayer(k) {
   tabs.layerChanged();
   sources.layerChanged();
   similarity.layerChanged();
+  models.layerChanged();
   if (!S.detail || S.detail.meta.status !== 'done') return;
   loadView();
   clearTimeout(textTimer);

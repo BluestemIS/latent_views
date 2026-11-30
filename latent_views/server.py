@@ -26,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from llm_common.runtime import DEFAULT_MODEL, MODELS
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from latent_views import similarity, sources
+from latent_views import comparison, similarity, sources
 from latent_views.analysis import direction, divergence, label_scores, layer_view, load_view, save_view
 from latent_views.capture import REPLACEMENT, d_model, n_points, token_texts
 from latent_views.dataset import Dataset, DatasetError
@@ -782,6 +782,64 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             similarity_cache.move_to_end(key)
             while len(similarity_cache) > SIMILARITY_CACHE_MAX:
                 similarity_cache.popitem(last=False)
+        return doc
+
+    comparison_cache: OrderedDict = OrderedDict()
+    COMPARISON_CACHE_MAX = 16
+
+    @app.get("/api/experiments/{eid}/comparison")
+    def get_comparison(eid: str, replay: str, layer: int, variant: str = "token", k: int = 8):
+        """The stable clusters of the experiment at a layer against what the replaying model (a done replay of it)
+        groups over the same tokens: best match, readability and a verdict per cluster, and the depth strip
+        (comparison.compare_clusters)."""
+        dataset(eid)
+        known(replay)
+        if variant not in VARIANTS:
+            raise HTTPException(400, f"variant is token or smooth (got '{variant}').")
+        P = meta(eid)["n_points"]
+        if layer == 0:
+            raise HTTPException(400, "Pick a layer above 0: layer 0 is the embedding, which no model reads differently.")
+        if not 1 <= layer <= P - 1:
+            raise HTTPException(400, f"layer must be between 1 and {P - 1} (got {layer}).")
+        rspec = store.spec(replay)
+        if rspec.replay_of != eid:
+            raise HTTPException(400, f"Experiment '{replay}' is not a replay of '{eid}'.")
+        if meta(replay)["status"] != "done":
+            raise HTTPException(400, f"The replay '{replay}' is {meta(replay)['status']}, not done.")
+        paths = {}
+        for role, e in (("source", eid), ("replay", replay)):
+            paths[e] = store.cache_dir(e) / f"discovery-{variant}-k{k}.json"
+            if not paths[e].is_file():
+                raise HTTPException(400, f"The {role} experiment '{e}' has no discovery for {variant}, k {k}; run "
+                                         "discovery there first.")
+        ds_rep = dataset(replay)
+        key = (eid, replay, layer, variant, k)
+        sig = tuple(p.stat().st_mtime_ns for p in paths.values())
+        with state:
+            hit = comparison_cache.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+
+        def with_members(e: str) -> dict:
+            doc, members = discovery_doc(e, variant, k)
+            return {"layers": [[{**c, "members": members[l][str(c["id"])]} for c in cs]
+                               for l, cs in enumerate(doc["layers"])]}
+        try:
+            out = comparison.compare_clusters(with_members(eid), with_members(replay), ds_rep, layer)
+        except (KeyError, IndexError) as e:
+            raise HTTPException(409, f"The discovery files of '{eid}' and '{replay}' do not match their layers ({e}).")
+        notes = ["The strip counts clusters by best match only; the list also tests whether the other model can "
+                 "read each cluster apart.",
+                 "Readability uses a difference-of-means probe held out by prompt, which is more conservative than "
+                 "the map's score."]
+        if not out["clusters"]:
+            notes.append("This layer has no stable clusters in the source experiment.")
+        doc = jsonable({"replay": replay, "replay_model": rspec.model, "layer": layer, **out, "notes": notes})
+        with state:
+            comparison_cache[key] = (sig, doc)
+            comparison_cache.move_to_end(key)
+            while len(comparison_cache) > COMPARISON_CACHE_MAX:
+                comparison_cache.popitem(last=False)
         return doc
 
     stale_memo: dict = {}

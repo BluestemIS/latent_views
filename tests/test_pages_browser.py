@@ -1264,3 +1264,80 @@ def test_replay_button(browser, synthetic_store, make_experiment):
         pg.wait_for_function("window.__lv.detail && window.__lv.detail.spec.name.startsWith('replay: ')",
                              timeout=10000)
     check(browser, app, act)
+
+
+def add_replay(store, eid, model="replay/model-9B", discover_it=True):
+    """A replay of eid: identical token table, other states, another model, with discovery for k 8 and 16."""
+    from latent_views.dataset import Dataset
+    from latent_views.discovery import discover
+    from tests.conftest import _make_experiment
+    rep, _ = _make_experiment(store, name="rep", seed=2, model=model)
+    doc = store._read(rep)
+    doc["spec"]["replay_of"] = eid
+    store._write(rep, doc)
+    if discover_it:
+        discover(Dataset.open(store, rep), store, rep, ks=(8, 16), variant="token")
+    return rep
+
+
+def set_layer(pg, k):
+    pg.evaluate("v => { const l = document.getElementById('layer'); l.value = v; "
+                "l.dispatchEvent(new Event('input', {bubbles: true})); }", k)
+
+
+def test_models_tab(browser, app_with_discovery, make_experiment):
+    app, store, eid = app_with_discovery
+    lone, _ = make_experiment(store, name="lone", seed=9)
+    rep = add_replay(store, eid)
+    note = ("Both models read exactly the same text: the larger model's own answers. A cluster with no counterpart is "
+            "something the smaller model does not group, even when given the same words.")
+    n_points = store.meta(eid)["n_points"]
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.select_option("#experiment", lone)  # no replay: no tab
+        view_shown(pg)
+        pg.wait_for_timeout(300)
+        assert pg.is_hidden("#tab-models")
+        pg.select_option("#experiment", rep)  # a replay is not replayed itself
+        view_shown(pg)
+        pg.wait_for_timeout(300)
+        assert pg.is_hidden("#tab-models")
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.wait_for_selector("#tab-models:visible")
+        pg.fill("#layer", "2")
+        pg.dispatch_event("#layer", "input")
+        view_shown(pg)
+        pg.click("#tab-models")
+        tab_active(pg, "models")
+        pg.wait_for_selector("#mod-list li")
+        assert "replay/model-9B" in pg.inner_text("#mod-title")
+        assert note in pg.inner_text("#mod-note")
+        assert pg.locator("#mod-strip button").count() == n_points
+        assert pg.is_hidden("#mod-replay")  # one replay: no picker
+        n = pg.locator("#mod-list li.mod-cluster").count()
+        assert n >= 1 and pg.locator("#mod-list .verdict").count() == n
+        assert pg.evaluate("window.__lv.modRows.length") == n
+        assert pg.locator("#mod-list li").first.locator(".c-key:has-text('best match')").count() == 1
+        pg.locator("#mod-list li button:has-text('Show on map')").first.click()
+        tab_active(pg, "map")
+        pg.wait_for_function("window.__lv.marked.length > 0")
+        pg.click("#tab-models")
+        tab_active(pg, "models")
+        pg.wait_for_selector("#mod-list li")
+        pg.locator("#mod-strip button[data-layer='1']").click()  # the strip moves the map's layer
+        pg.wait_for_function("window.__lv.layer === 1")
+        pg.wait_for_function("document.querySelector('#mod-layer').textContent === 'at L1'")
+        set_layer(pg, 0)
+        pg.wait_for_function("document.getElementById('mod-status').textContent === 'Pick a layer above 0.'")
+        assert pg.locator("#mod-list li").count() == 0
+        set_layer(pg, 2)
+        pg.wait_for_selector("#mod-list li")
+        pg.click("#tab-discovery")
+        pg.click("#disc-k button[data-k='32']")  # no discovery file for k 32 in either experiment
+        pg.click("#tab-models")
+        tab_active(pg, "models")
+        pg.wait_for_function("document.getElementById('mod-status').textContent.includes('no discovery for token, k 32')")
+        assert pg.locator("#mod-list li").count() == 0
+    check(browser, app, act, allow=("status of 400",))
