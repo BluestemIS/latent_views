@@ -16,7 +16,7 @@
   /* stable clusters on the map (fixed order; the 9th and later share --c-more), and the discovery tags */
   --c1: #257de0; --c2: #f47230; --c3: #00b894; --c4: #f2a600; --c5: #ee7fac; --c6: #008a17; --c7: #6a4ce2; --c8: #ec4647;
   --c-more: #8c564b;
-  --topic: #257de0; --mode: #f47230; --mixed: #00b894;
+  --topic: #257de0; --mode: #f47230; --mixed: #00b894; --word: #6a4ce2;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -24,7 +24,7 @@
     --paper: #151a21; --panel: #1c232c; --ink: #dce3ea; --muted: #97a3b2; --rule: #313b47;
     --s1: #3987e5; --s2: #d95926; --a: #3cc2b9; --b: #ec6aa1; --band: rgba(141, 180, 234, 0.09); --focus: #6ea4ff;
     --c1: #338ced; --c2: #e76624; --c3: #00a888; --c4: #d28e05; --c5: #e24d8b; --c6: #0aac23; --c7: #9887ef; --c8: #eb6263;
-    --c-more: #c49c94; --topic: #338ced; --mode: #e76624; --mixed: #00a888;
+    --c-more: #c49c94; --topic: #338ced; --mode: #e76624; --mixed: #00a888; --word: #9887ef;
     color-scheme: dark;
   }
 }
@@ -32,7 +32,7 @@
   --paper: #151a21; --panel: #1c232c; --ink: #dce3ea; --muted: #97a3b2; --rule: #313b47;
   --s1: #3987e5; --s2: #d95926; --a: #3cc2b9; --b: #ec6aa1; --band: rgba(141, 180, 234, 0.09); --focus: #6ea4ff;
   --c1: #338ced; --c2: #e76624; --c3: #00a888; --c4: #d28e05; --c5: #e24d8b; --c6: #0aac23; --c7: #9887ef; --c8: #eb6263;
-  --c-more: #c49c94; --topic: #338ced; --mode: #e76624; --mixed: #00a888;
+  --c-more: #c49c94; --topic: #338ced; --mode: #e76624; --mixed: #00a888; --word: #9887ef;
   color-scheme: dark;
 }
 
@@ -274,6 +274,7 @@ button.chip { cursor: pointer; font-weight: 400; }
 #flow .tag-topic, .sw.tag-topic { fill: var(--topic); background: var(--topic); }
 #flow .tag-mode, .sw.tag-mode { fill: var(--mode); background: var(--mode); }
 #flow .tag-mixed, .sw.tag-mixed { fill: var(--mixed); background: var(--mixed); }
+#flow .tag-word-class, .sw.tag-word-class { fill: var(--word); background: var(--word); }
 .flow-key { margin-top: 6px; }
 .flow-key .key { display: inline-flex; align-items: center; margin-right: 10px; color: var(--ink); }
 .cluster-col { min-width: 0; }
@@ -286,6 +287,7 @@ button.chip { cursor: pointer; font-weight: 400; }
 .tag-topic.tag { border-color: var(--topic); }
 .tag-mode.tag { border-color: var(--mode); }
 .tag-mixed.tag { border-color: var(--mixed); }
+.tag-word-class.tag { border-color: var(--word); }
 .c-line { display: flex; gap: 8px; margin-top: 5px; font-size: 0.85rem; min-width: 0; }
 .c-key { flex: none; width: 6.5em; color: var(--muted); font-size: 0.78rem; padding-top: 1px; }
 .c-line > :last-child { min-width: 0; flex: 1; overflow-wrap: anywhere; }

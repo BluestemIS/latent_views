@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from latent_views.analysis import direction, divergence, label_scores, layer_view, load_view, save_view
 from latent_views.capture import d_model, n_points
 from latent_views.dataset import Dataset, DatasetError
+from latent_views.discovery import retag
 from latent_views.experiments import estimate_tokens, format_prompt, starters, validate
 from latent_views.jobs import JobBusy, Jobs, Pooled
 from latent_views.store import RESERVE_BYTES, ExperimentSpec, Store, disk_estimate, free_bytes
@@ -349,6 +350,9 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             hit = discovery_cache.get(key)
         if hit is None or hit[0] != mtime:
             doc = json.loads(path.read_text())
+            if retag(doc, dataset(eid)):  # written before the word-class/topic/mode rule: re-tag and save once
+                write_atomic(path, json.dumps(doc).encode())
+                mtime = path.stat().st_mtime_ns
             members = [{str(c["id"]): np.asarray(c.pop("members"), np.int64) for c in layer}
                        for layer in doc["layers"]]
             hit = (mtime, doc, members)

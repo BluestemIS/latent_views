@@ -1,5 +1,6 @@
 """The HTTP API on CPU: a stub runtime (no model) over synthetic store experiments. Capture is replaced by a fake that
 writes synthetic states, so the job runner is covered too; the real capture runs in test_server_gpu.py."""
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -377,6 +378,30 @@ def test_discovery_job_and_endpoints(tmp_path, monkeypatch):
                           params={"variant": "smooth", "k": 4}).json()["layers"]) == 4
     assert client.get(f"/api/experiments/{eid}/discovery/members",
                       params={"variant": "smooth", "k": 4, "layer": 9}).status_code == 400
+
+
+def test_old_discovery_file_is_retagged_on_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture())
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec("discovery", 3)).json()["id"]
+    assert wait_idle(client)["error"] is None
+    path = store.cache_dir(eid) / "discovery-token-k8.json"
+    doc = json.loads(path.read_text())
+    fresh = [(c["tag"], c["stretch"]) for L in doc["layers"] for c in L if c["stable"]]
+    assert fresh
+    for L in doc["layers"]:  # as written before the new rule
+        for c in L:
+            if c["stable"]:
+                c["entropy"], c["tag"] = 0.9, "mode"
+                for f in ("spread", "stretch", "n_sets"):
+                    del c[f]
+    path.write_text(json.dumps(doc))
+    client = TestClient(server.make_app(stub_rt(), store))  # a restarted server
+    d = client.get(f"/api/experiments/{eid}/discovery", params={"variant": "token", "k": 8}).json()
+    assert [(c["tag"], c["stretch"]) for L in d["layers"] for c in L if c["stable"]] == fresh
+    saved = json.loads(path.read_text())
+    assert all("entropy" not in c and "stretch" in c for L in saved["layers"] for c in L if c["stable"])
 
 
 def test_detail_of_running_experiment_with_partial_line(tmp_path, make_experiment):

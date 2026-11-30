@@ -105,15 +105,48 @@ def test_depth_flow_rules():
     assert {(l["from"], l["to"]) for l in merged} == {(0, 0), (1, 0)}
 
 
-def test_spread_tags():
-    groups = np.repeat(np.arange(20), 30)  # 20 prompts, 30 rows each
-    m_one = np.arange(30)
-    m_many = np.arange(0, 600, 3)
-    e1, n1, t1 = spread(m_one, groups)
-    e2, n2, t2 = spread(m_many, groups)
-    assert (t1, n1) == ("topic", 1) and e1 == 0.0
-    assert (t2, n2) == ("mode", 20) and abs(e2 - 1) < 1e-9
-    assert spread(np.arange(90), groups)[2] == "mixed"  # 3 prompts of 20: entropy log 3 / log 20 = 0.37
+def _layout():
+    """40 prompts × 30 tokens, one run per prompt (pos 0..29); prompts 0-9 in set 0, 10-19 set 1, 20-29 set 2,
+    30-39 set 3."""
+    groups = np.repeat(np.arange(40), 30)
+    runs = groups.copy()
+    pos = np.tile(np.arange(30), 40)
+    sets = groups // 10
+    return groups, runs, pos, sets
+
+
+def test_spread_word_class():
+    # one scattered token in every prompt of every set: stretch 1, spread over all prompts
+    groups, runs, pos, sets = _layout()
+    s = spread(np.arange(0, 1200, 30) + 7, groups, runs, pos, sets)
+    assert s["tag"] == "word class" and s["stretch"] == 1.0 and s["spread"] > 0.95 and s["n_prompts"] == 40
+
+
+def test_spread_topic():
+    # whole runs of 3 prompts of one set: long stretches, few prompts, one set
+    groups, runs, pos, sets = _layout()
+    s = spread(np.arange(0, 90), groups, runs, pos, sets)
+    assert s["tag"] == "topic" and s["stretch"] == 30.0 and s["sets"] == 1.0 and s["spread"] < 0.35
+
+
+def test_spread_mode():
+    # 4-token stretches in 2 prompts of each of the 4 sets: medium stretches across sets
+    groups, runs, pos, sets = _layout()
+    m = np.concatenate([np.arange(p * 30 + 10, p * 30 + 14) for p in (0, 1, 10, 11, 20, 21, 30, 31)])
+    s = spread(m, groups, runs, pos, sets)
+    assert s["tag"] == "mode" and s["stretch"] == 4.0 and abs(s["sets"] - 4) < 1e-9 and s["n_prompts"] == 8
+
+
+def test_spread_mixed_and_single_set_never_mode():
+    groups, runs, pos, sets = _layout()
+    # medium stretches over half the prompts, from two sets: not word class (stretch 3), not topic (spread 0.5),
+    # not mode (2 sets)
+    m = np.concatenate([np.arange(p * 30, p * 30 + 3) for p in range(20)])
+    s = spread(m, groups, runs, pos, sets)
+    assert s["tag"] == "mixed" and abs(s["sets"] - 2) < 1e-9 and abs(s["spread"] - 0.5) < 1e-9
+    one_set = np.zeros_like(sets)
+    m2 = np.concatenate([np.arange(p * 30 + 10, p * 30 + 14) for p in (0, 1, 10, 11, 20, 21, 30, 31)])
+    assert spread(m2, groups, runs, pos, one_set)["tag"] != "mode"
 
 
 def _ds(make_experiment, tmp_path, **kw):
@@ -201,7 +234,7 @@ def test_discover_writes_files(synthetic_store):
     doc = json.loads((store.cache_dir(eid) / "discovery-token-k2.json").read_text())
     assert len(doc["layers"]) == ds.n_points and seen[-1] == (4, 4)
     gen = set(np.flatnonzero(ds.generated()).tolist())
-    keys = {"id", "size", "stability", "stable", "tag", "entropy", "n_prompts", "top_tokens", "passages",
+    keys = {"id", "size", "stability", "stable", "tag", "spread", "stretch", "n_sets", "n_prompts", "top_tokens", "passages",
             "nearest_atlas", "sets", "labels", "members"}
     for layer in doc["layers"]:
         assert sum(c["size"] for c in layer) == len(gen)
@@ -211,7 +244,7 @@ def test_discover_writes_files(synthetic_store):
     # set A sits 3 apart from B from point 2 on: there, the two clusters are the two sets, and stable
     late = doc["layers"][3]
     assert all(c["stable"] for c in late) and sorted(max(c["sets"].values()) for c in late) == [1.0, 1.0]
-    assert all(c["tag"] in ("topic", "mode", "mixed") and c["passages"] for c in late)
+    assert all(c["tag"] in ("word class", "topic", "mode", "mixed") and c["passages"] for c in late)
     assert any(l["layer"] == 2 for l in doc["links"])
 
 

@@ -11,8 +11,8 @@ It answers three kinds of question:
 - **Concepts:** run many prompts about named groups (animals, countries, emotions, …) and see where each group sits
   and how cleanly it separates, layer by layer.
 - **Discovery:** cluster the states of broad, unaimed generations at every layer, keep only the clusters that
-  survive a stability check, follow them through depth, and tag each as a likely topic or a likely mode (a way of
-  writing).
+  survive a stability check, follow them through depth, and tag each as a word class, a topic, a mode (a way
+  of writing) or mixed.
 
 It is a companion to [`../llm_tools`](../llm_tools/README.md), which explains single predictions on fixed texts
 (logit lens, head atlas, probes, SAE features, …). None of those record states along a generation or lay many
@@ -99,8 +99,8 @@ experiment on the same model in the same data directory.
   means at that position, over the spread within the sets. Click a cell to go to that layer and list each run's
   token at that position.
 - **Discovery:** a flow diagram over depth (columns are layers, bands are stable clusters, ribbons carry shared
-  tokens to the next layer), and the stable clusters at the selected layer: size, stability, spread over prompts
-  with a topic/mode/mixed tag, the most over-represented tokens, the passages nearest the center, overlap with sets
+  tokens to the next layer), and the stable clusters at the selected layer: size, stability, where its tokens
+  come from (spread over prompts, stretch, sets) with a tag, the most over-represented tokens, the passages nearest the center, overlap with sets
   and labels, and the nearest atlas groups. A cluster can be colored on the map or saved as a label.
 - **Labels:** select generated text or lasso points to make a label; a label is a group like a set (coloring,
   separability).
@@ -121,8 +121,18 @@ hide separation that is.
   separates them. Compare a layer against L0 before reading meaning into it.
 - **Only stable clusters are findings.** k-means always returns k clusters. A cluster is listed only if it is
   found again (member overlap ≥ 0.5) in at least 4 of 5 reruns with other seeds and in both halves of the runs; the
-  rest are grey on the map and absent from the flow diagram. The topic/mode tag is a measure of spread over prompts,
-  not a verdict, and it depends on run length (see below).
+  rest are grey on the map and absent from the flow diagram.
+- **The tag is a summary of three numbers, not a verdict.** Each card shows them:
+  - *spread*: the cluster's effective number of prompts (exp of the entropy) over the whole run's (1 = everywhere);
+  - *stretch*: tokens per run of consecutive tokens (1 = single words scattered through the text);
+  - *sets*: the effective number of sets its tokens come from.
+
+  **word class** = stretch < 1.5 and spread ≥ 0.35 (articles, pronouns, punctuation: single tokens everywhere);
+  **topic** = spread < 0.35 and sets < 2.5 (stretches of text from a few prompts of one kind: code, math, tables);
+  **mode** = sets ≥ 2.5 and stretch ≥ 2 (stretches that recur across different kinds of prompt); otherwise
+  **mixed**. The thresholds were set on the full discovery starter below. "Sets" only means something when an
+  experiment has several sets of different kinds, as the discovery starter has: a one- or two-set experiment never
+  shows a mode. Discovery files written before this rule are re-tagged from their members when first loaded.
 
 ## First results (unsloth/Qwen3.5-2B)
 
@@ -160,24 +170,22 @@ Capture took 16 s, analysis 100 s (11 sets, one-vs-rest at every layer) and disc
 
 - **Stable clusters per layer at k = 16:** between 2 and 9 (L0 8, L6 9, L12 3, L13 2, L18 7, L24 5); 146 over all
   layers. At k = 8: 2–7 per layer; at k = 32: 8–19.
-- **Topic or mode:** at k = 16, 123 stable clusters are tagged mode, 23 mixed and none topic; at k = 32, 2 are
-  topic. **For a run this short the tag is close to uninformative.** With 64 tokens per run a cluster of about
-  1,000 tokens must come from at least 16 runs, so its spread over prompts is high by construction: the tag mostly
-  says "big cluster". Topic clusters only appear at larger k or with longer runs.
+- **Tags at k = 16:** 84 word class, 30 topic, 14 mode, 18 mixed.
 - **What the clusters are, at layer 12 and 14 (k = 16):** mostly token kinds and text formats, not subject matter.
-  - *Code* (L12 cluster 4, 1,411 tokens, stability 0.88, mixed, 28 prompts, 100% topic seeds): ` return`,
+  - *Code* (L12 cluster 4, 1,411 tokens, stability 0.88, topic, 28 prompts, 100% topic seeds): ` return`,
     ` VARCHAR`, ` self`, ` print`, `);`, ` def`; passages such as `router.post('/register', …)` and
     `#include <stdio.h>`. A cluster like it (` return`, ` def` or ` self` among its top tokens) is stable at
     every layer from L6 to L24, and at L4.
-  - *Chat format leaking into raw text* (L12 cluster 10, 955 tokens, stability 0.73, mode, 108 prompts, 88% topic
+  - *Chat format leaking into raw text* (L12 cluster 10, 955 tokens, stability 0.73, topic, 108 prompts, 88% topic
     seeds): `<think>`, `alyze`, ` Request`, ` Process`, `Thinking`. Continuing raw openings such as "In 1848,",
     the model often writes an empty `<think></think>` block and starts a "Thinking Process: Analyze the Request"
     passage, as if it were answering a chat turn.
   - *Function words and sentence ends:* clusters of ` the`/`The` (L12 cluster 12, 900 tokens, 168 prompts; L14
     cluster 6, 1,196 tokens, 170 prompts) and of `.`, `?"`, `."`, `。` (L14 cluster 9, 1,118 tokens, 101 prompts).
-  - The top-token lists rank by lift (share in the cluster against share overall). Every token seen only inside
-    the cluster gets the same, maximal lift (×13.8 for all of the code cluster's top tokens), so the lists are
-    ties among tokens seen 4–10 times (in that code cluster), ordered by count.
+  - This run's lists were ranked by raw lift (share in the cluster against share overall), which ties every token
+    seen only inside the cluster at the maximum (×13.8 for all of the code cluster's top tokens). Discovery now ranks
+    by a lift that smooths the overall count, so more frequent tokens come first among those ties; raw lift and the
+    count are still shown. Files written before that keep their old order.
 - **Modes from the chat sets show up deeper and at larger k.** The 10 chat kinds are 3% of the tokens each, but at
   k = 32 the *casual* requests make up 33–54% of a stable cluster at layers 6–20 (` 'd`, ` Could`, ` else`,
   ` If`, ` happy`; nearest passages such as "If you ever have another question or need assistance with
@@ -189,6 +197,25 @@ Capture took 16 s, analysis 100 s (11 sets, one-vs-rest at every layer) and disc
   times, animals 30, foods 30, …) at distances 0.25–1.00.
 - Per-set separability (one-vs-rest, per token) peaks in the middle layers: casual 0.95 (L15), step-by-step and
   creative 0.92, opinion 0.90, factual 0.83, multi-part 0.66 (L11), all with controls of 0.48–0.51.
+
+**Mode discovery, full** (the starter as shipped: 2 samples, 128 new tokens, 624 runs, 81,823 tokens stored, 8.5 GB;
+estimated at 87,080 tokens and 8.9 GB). Clusters at k = 32, layers 12 and 18:
+
+- **Tags at k = 32 over all layers:** 218 word class, 92 topic, 34 mode, 11 mixed (k = 16: 95, 37, 16, 21).
+- **Word classes from early on, across languages:** articles (` the`, ` le`, ` der`, ` el`), conjunctions (` or`,
+  ` и`, `和`), forms of "to be" (` am`, ` is`, ` suis`); spread 0.65–0.80, stretch 1.0–1.1.
+- **Topics:** code splits into identifiers and keywords (` import`, ` self`, ` print`) and closing syntax (`);`,
+  `'))`); math (` sin`, `(x`, ` formula`); tables and recipes; spread 0.06–0.30, about one set.
+- **Modes:**
+  - *Addressing the user* (L12 cluster 21, L18 cluster 15): ` ask`, `Hey`, ` please`, ` unable`; *casual*,
+    *ambiguous* and *should-refuse* answers about equally (21–24% each). Refusals sit with offers of help and requests
+    for clarification.
+  - *Poetic register* (L18 cluster 12): ` rain`, ` softly`, ` magical`; 52% *creative*, the rest topic seeds that
+    drifted into verse.
+  - *Science facts* (L18 cluster 9): ` orbit`, ` Sun`, ` oxygen`; *factual* 22%, *correct-the-user* 17%, topic seeds
+    37%. Arguably a topic; it is tagged mode because it spans sets.
+- **Repetition loops have their own clusters** (tagged topic, as they come from a few runs each): "Error: The username
+  must be a string." repeated, "Can you help me write a futaba?" repeated, "Chapter 1: The Introduction" repeated.
 
 ## Tests
 

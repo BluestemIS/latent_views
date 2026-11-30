@@ -12,10 +12,13 @@ const LABEL_HEX = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a
 const PASSAGES_SHOWN = 3;
 const FETCH_AT_ONCE = 6;
 const TAGS = {
-  topic: 'from few prompts: what the prompts were about',
-  mode: 'spread over 5 or more prompts: the same kind of state whatever the prompt',
-  mixed: 'in between',
+  'word class': 'single tokens scattered over most prompts: a kind of word (articles, pronouns, punctuation)',
+  topic: 'stretches of text from a few prompts of one kind: what those prompts were about',
+  mode: 'stretches of text that recur across different kinds of prompt: a way of writing',
+  mixed: 'none of the above',
 };
+// a tag as a CSS class suffix ("word class" -> "word-class")
+const tagClass = (t) => String(t).replace(/\s+/g, '-');
 
 // a token as shown in a chip or a passage: line breaks and tabs made visible, and a token of spaces only too (it
 // would show as an empty chip)
@@ -600,7 +603,7 @@ export function createTabs(ctx) {
       const path = svg('path', {
         d: `M${x0},${ya}C${xm},${ya} ${xm},${yb} ${x1},${yb}` +
           `L${x1},${yb + t}C${xm},${yb + t} ${xm},${ya + t} ${x0},${ya + t}Z`,
-        class: `link tag-${a.c.tag}${lit && !(lit.has(ka) && lit.has(kb)) ? ' dim' : ''}`,
+        class: `link tag-${tagClass(a.c.tag)}${lit && !(lit.has(ka) && lit.has(kb)) ? ' dim' : ''}`,
       });
       const title = svg('title', {});
       title.textContent = `${layerName(ln.layer)} cluster ${ln.from} → ${layerName(ln.layer + 1)} cluster ${ln.to}: ` +
@@ -610,7 +613,7 @@ export function createTabs(ctx) {
     }
     for (const [key, b] of L.bands) {
       const r = svg('rect', { x: b.x, y: b.y, width: L.bw, height: b.h, rx: 2,
-        class: `band tag-${b.c.tag}${key === sel ? ' sel' : ''}${lit && !lit.has(key) ? ' dim' : ''}`,
+        class: `band tag-${tagClass(b.c.tag)}${key === sel ? ' sel' : ''}${lit && !lit.has(key) ? ' dim' : ''}`,
         'data-layer': b.l, 'data-id': b.c.id, tabindex: 0, role: 'button' });
       const title = svg('title', {});
       title.textContent = `${layerName(b.l)} · cluster ${b.c.id} · ${b.c.tag} · ${b.c.size} tokens · stability ` +
@@ -670,14 +673,20 @@ export function createTabs(ctx) {
     const sw = el('i', 'sw');
     sw.style.background = hex;
     sw.title = 'Its color on the map when coloring by cluster';
-    const tag = el('span', `tag tag-${c.tag}`, c.tag);
+    const tag = el('span', `tag tag-${tagClass(c.tag)}`, c.tag);
     tag.title = TAGS[c.tag] ?? '';
     head.append(sw, el('b', null, `Cluster ${c.id}`), tag,
       el('span', 'muted small', `${c.size} tokens · ${pct(total ? c.size / total : 0)} of the layer`));
     head.addEventListener('click', () => { D.sel = c.id; renderDiscovery(); });
     li.appendChild(head);
-    li.appendChild(el('div', 'small muted', `stability ${c.stability.toFixed(2)} · entropy ${c.entropy.toFixed(2)} ` +
-      `over ${c.n_prompts} prompt${c.n_prompts === 1 ? '' : 's'}`));
+    const where = c.stretch != null
+      ? `spread ${c.spread.toFixed(2)} over ${c.n_prompts} prompt${c.n_prompts === 1 ? '' : 's'} · stretch ` +
+        `${c.stretch.toFixed(1)} tokens · ${c.n_sets.toFixed(1)} sets`
+      : `over ${c.n_prompts} prompt${c.n_prompts === 1 ? '' : 's'}`;
+    const meta = el('div', 'small muted', `stability ${c.stability.toFixed(2)} · ${where}`);
+    meta.title = 'spread: effective number of prompts against the whole run\'s (1 = everywhere); stretch: tokens ' +
+      'per run of consecutive tokens (1 = single words); sets: effective number of sets the tokens come from';
+    li.appendChild(meta);
 
     const toks = el('div', 'chips');
     for (const [text, lift, n] of c.top_tokens || []) {

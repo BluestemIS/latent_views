@@ -1,9 +1,9 @@
 """Discovery: k-means clusters of the stored states at every readout point, kept as findings only when they are
-stable, followed through depth, tagged as a topic or a mode, and described.
+stable, followed through depth, tagged (word class, topic, mode or mixed), and described.
 
 Pipeline per readout point (generated rows only): smooth (variant "smooth": each token becomes the mean of the up-to-8
 tokens of its run ending at it), normalize (analysis.normalize: subtract the column mean, unit rows), reduce (PCA to
-64 dims), then for every k the stability check, and for stable clusters the spread over prompts (topic or mode hint),
+64 dims), then for every k the stability check, and for stable clusters where its tokens come from (spread over prompts, stretch, sets: the tag),
 a description (over-represented tokens, nearest passages) and the nearest atlas groups.
 
 Stability (spec): the reference clustering is kmeans(seed=0). It is rerun with seeds 1..5 on all rows, and with seed 0
@@ -38,7 +38,7 @@ from latent_views.dataset import Dataset
 from latent_views.store import Store
 
 __all__ = ["Cluster", "normalize", "smooth", "reduce", "kmeans", "overlap", "stable_clusters", "depth_flow", "spread",
-           "describe", "nearest_atlas", "discover"]
+           "retag", "describe", "nearest_atlas", "discover"]
 
 THRESHOLD = 0.5
 LINK = 0.5  # depth flow: |a & b| / min(|a|, |b|) needed for a link
@@ -213,20 +213,76 @@ def depth_flow(layers: list[list[Cluster]]) -> list[dict]:
     return links
 
 
-def spread(members: np.ndarray, prompt_group: np.ndarray) -> tuple[float, int, Literal["topic", "mode", "mixed"]]:
-    """(entropy of the members over prompt groups / log(number of groups in prompt_group), number of groups the
-    members come from, tag): "mode" when entropy >= 0.6 over >= 5 prompts, "topic" when entropy <= 0.3, else
-    "mixed". prompt_group is per row (Dataset.group_of_row); members index into it."""
-    prompt_group = np.asarray(prompt_group)
-    _, counts = np.unique(prompt_group[np.asarray(members, np.int64)], return_counts=True)
-    n_prompts = len(counts)
-    total = len(np.unique(prompt_group))
-    ent = 0.0
-    if total > 1 and n_prompts > 1:
-        p = counts / counts.sum()
-        ent = min(1.0, float(-(p * np.log(p)).sum() / np.log(total)))
-    tag = "mode" if ent >= 0.6 and n_prompts >= 5 else "topic" if ent <= 0.3 else "mixed"
-    return ent, n_prompts, tag
+# the tag rule (see README "Reading the discovery tab"); calibrated on the full discovery starter on Qwen3.5-2B
+WORD_STRETCH = 1.5   # word class: typical stretch under this many tokens ...
+WORD_SPREAD = 0.35   # ... and spread over prompts at least this
+TOPIC_SPREAD = 0.35  # topic: spread under this ...
+TOPIC_SETS = 2.5     # ... and fewer effective sets than this
+MODE_SETS = 2.5      # mode: at least this many effective sets ...
+MODE_STRETCH = 2.0   # ... and a typical stretch of at least this many tokens
+
+
+def _effective(labels: np.ndarray) -> float:
+    """exp(entropy) of the label distribution: the effective number of distinct labels (1 for one label)."""
+    _, c = np.unique(labels, return_counts=True)
+    p = c / c.sum()
+    return float(np.exp(-(p * np.log(p)).sum()))
+
+
+def spread(members: np.ndarray, prompt_group: np.ndarray, runs: np.ndarray, pos: np.ndarray, set_ids: np.ndarray,
+           base: np.ndarray | None = None) -> dict:
+    """Where a cluster's tokens come from, as three numbers and a tag. All arrays are per row; members (and base,
+    the rows that make up the dataset, default all) index into them.
+
+    - spread: the effective number of prompts among the members, divided by the effective number of prompts among
+      the base rows (1 = spread like the data, small = a few prompts).
+    - stretch: members per run of consecutive positions in one run (1 = scattered single tokens).
+    - sets: the effective number of sets among the members.
+    - tag: "word class" (stretch < WORD_STRETCH and spread >= WORD_SPREAD), else "topic" (spread < TOPIC_SPREAD and
+      sets < TOPIC_SETS), else "mode" (sets >= MODE_SETS and stretch >= MODE_STRETCH), else "mixed". A single-set
+      experiment can never show a mode."""
+    m = np.sort(np.asarray(members, np.int64))
+    prompt_group, runs, pos, set_ids = map(np.asarray, (prompt_group, runs, pos, set_ids))
+    b = np.arange(len(prompt_group)) if base is None else np.asarray(base, np.int64)
+    spread_ = min(1.0, _effective(prompt_group[m]) / _effective(prompt_group[b])) if len(m) else 0.0
+    if len(m):
+        o = m[np.lexsort((pos[m], runs[m]))]
+        breaks = (np.diff(runs[o]) != 0) | (np.diff(pos[o]) != 1)
+        stretch = len(o) / (int(breaks.sum()) + 1)
+    else:
+        stretch = 0.0
+    sets = _effective(set_ids[m]) if len(m) else 0.0
+    if stretch < WORD_STRETCH and spread_ >= WORD_SPREAD:
+        tag = "word class"
+    elif spread_ < TOPIC_SPREAD and sets < TOPIC_SETS:
+        tag = "topic"
+    elif sets >= MODE_SETS and stretch >= MODE_STRETCH:
+        tag = "mode"
+    else:
+        tag = "mixed"
+    return {"spread": float(spread_), "stretch": float(stretch), "sets": float(sets),
+            "n_prompts": int(len(np.unique(prompt_group[m]))), "tag": tag}
+
+
+def _spread_fields(s: dict) -> dict:
+    """spread()'s result as cluster-document fields."""
+    return {"spread": s["spread"], "stretch": s["stretch"], "n_sets": s["sets"], "n_prompts": s["n_prompts"],
+            "tag": s["tag"]}
+
+
+def retag(doc: dict, ds: Dataset) -> bool:
+    """Bring a discovery document written before the word-class/topic/mode rule up to date in place: recompute
+    spread, stretch, n_sets, n_prompts and tag of every stable cluster from its members (which must still be in the
+    document). Returns True when anything changed."""
+    stale = [c for layer in doc["layers"] for c in layer if c["stable"] and "stretch" not in c]
+    if not stale:
+        return False
+    t = ds.tokens
+    groups, base = ds.group_of_row(), np.flatnonzero(ds.generated())
+    for c in stale:
+        c.pop("entropy", None)
+        c.update(_spread_fields(spread(np.asarray(c["members"], np.int64), groups, t.run, t.pos, t.set, base=base)))
+    return True
 
 
 def describe(members: np.ndarray, ds: Dataset, X: np.ndarray, center: np.ndarray, k_passages: int = 8,
@@ -319,7 +375,7 @@ def discover(ds: Dataset, store: Store, eid: str, ks: tuple[int, ...] = (8, 16, 
              progress: Callable[[int, int], None] = lambda done, total: None) -> None:
     """Cluster the generated rows at every readout point for every k, and write cache/discovery-{variant}-k{k}.json
     = {"layers": [per readout point, [cluster dicts]], "links": depth_flow}. Cluster dict: id, size, stability,
-    stable, tag, entropy, n_prompts, top_tokens, passages, nearest_atlas (these six None for unstable clusters;
+    stable, tag, spread, stretch, n_sets, n_prompts, top_tokens, passages, nearest_atlas (these None for unstable clusters;
     nearest_atlas [] without an atlas), sets ({set name: fraction of members}), labels ({hand label: fraction of
     members}), members (token row indices). progress(done, total) counts readout points."""
     t = ds.tokens
@@ -349,11 +405,11 @@ def discover(ds: Dataset, store: Store, eid: str, ks: tuple[int, ...] = (8, 16, 
                 frac: dict[str, float] = {}
                 for s, f in enumerate(np.bincount(t.set[m], minlength=len(set_names)) / len(m)):
                     frac[set_names[s]] = frac.get(set_names[s], 0.0) + float(f)
-                d = dict(id=c.id, size=len(m), stability=c.stability, stable=c.stable, tag=None, entropy=None,
-                         n_prompts=None, top_tokens=None, passages=None, nearest_atlas=None, sets=frac,
+                d = dict(id=c.id, size=len(m), stability=c.stability, stable=c.stable, tag=None, spread=None,
+                         stretch=None, n_sets=None, n_prompts=None, top_tokens=None, passages=None, nearest_atlas=None, sets=frac,
                          labels={n: float(mask[m].mean()) for n, mask in label_masks.items()}, members=m)
                 if c.stable:
-                    d["entropy"], d["n_prompts"], d["tag"] = spread(m, groups)
+                    d.update(_spread_fields(spread(m, groups, t.run, t.pos, t.set, base=rows)))
                     d.update(describe(m, ds, Rfull, R[local].mean(0)))
                     d["nearest_atlas"] = nearest_atlas(N[local].mean(0, dtype=np.float64), centers)
                 clusters.append(replace(c, members=m))
