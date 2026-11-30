@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pytest
 
@@ -180,3 +182,52 @@ def test_empty_layer_and_numpy_scalars(tmp_path):
                    np.float32(0.25))
     w.append([row], np.zeros((1, 1, 4), np.float16)); w.close()
     assert st.tokens(eid).token_id.tolist() == [5] and st.tokens(eid).prob[0] == 0.25
+
+
+def test_replay_of_roundtrip_and_old_files():
+    d = ExperimentSpec(**{**_spec().__dict__, "replay_of": "x"}).to_dict()
+    assert ExperimentSpec.from_dict(d).replay_of == "x"
+    del d["replay_of"]
+    assert ExperimentSpec.from_dict(d).replay_of is None
+
+
+def test_create_records_owner(tmp_path):
+    import socket
+    st = Store(tmp_path)
+    eid = st.create(_spec(), n_points=2, d_model=4)
+    o = st.meta(eid)["owner"]
+    assert o["pid"] == os.getpid() and o["host"] == socket.gethostname() and o["started"]
+    assert st.live_owner(eid) == o
+    st.set_status(eid, "done")
+    assert st.live_owner(eid) is None
+
+
+def test_list_has_replay_of(tmp_path):
+    st = Store(tmp_path)
+    st.create(ExperimentSpec(**{**_spec().__dict__, "replay_of": "src"}), 2, 4)
+    assert st.list()[0]["replay_of"] == "src"
+
+
+def test_mark_interrupted_leaves_live_foreign_owner(tmp_path):
+    import socket
+    import subprocess
+    st = Store(tmp_path)
+    live, other_host, no_owner = (st.create(_spec(n), n_points=2, d_model=4) for n in ("live", "far", "old"))
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        st._update_meta(live, owner=dict(pid=proc.pid, host=socket.gethostname(), started="t"))
+        st._update_meta(other_host, owner=dict(pid=1, host="elsewhere.invalid", started="t"))
+        doc = st._read(no_owner)
+        del doc["meta"]["owner"]
+        st._write(no_owner, doc)
+        before = (st.root / live / "experiment.json").read_bytes()
+        assert st.mark_interrupted() == [no_owner]
+        assert st.meta(live)["status"] == "running" and st.meta(other_host)["status"] == "running"
+        assert (st.root / live / "experiment.json").read_bytes() == before
+        assert st.live_owner(other_host)["host"] == "elsewhere.invalid"
+    finally:
+        proc.terminate()
+        proc.wait()
+    assert st.live_owner(live) is None
+    assert st.mark_interrupted() == [live]
+    assert st.meta(live)["status"] == "interrupted" and st.meta(other_host)["status"] == "running"

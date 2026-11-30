@@ -941,3 +941,23 @@ def test_similarity_cache_follows_labels(client, eid):
     assert client.put(f"/api/experiments/{eid}/labels", json=lab).status_code == 200
     names = [f["name"] for f in client.get(url, params=p).json()["findings"]]
     assert "early" in names and "early" not in [f["name"] for f in first["findings"]]
+
+
+def test_delete_refuses_live_foreign_owner(setup, make_experiment):
+    import socket
+    import subprocess
+    client, store, _ = setup
+    other, _ = make_experiment(store, name="theirs", seed=5)
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        store._update_meta(other, status="running",
+                           owner=dict(pid=proc.pid, host=socket.gethostname(), started="t"))
+        r = client.delete(f"/api/experiments/{other}")
+        assert r.status_code == 409
+        assert r.json()["detail"] == (f"Experiment '{other}' is running under another server "
+                                      f"(process {proc.pid}); wait for it to finish.")
+        assert (store.root / other).exists()
+    finally:
+        proc.terminate()
+        proc.wait()
+    assert client.delete(f"/api/experiments/{other}").status_code == 200

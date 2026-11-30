@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import socket
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,18 @@ class SetSpec:
     kind: Literal["chat", "raw"] = "chat"
 
 
+def _pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 @dataclass
 class ExperimentSpec:
     name: str
@@ -41,6 +54,7 @@ class ExperimentSpec:
     temperature: float = 0.7
     seed: int = 0
     pool: list[str] = field(default_factory=list)
+    replay_of: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -154,7 +168,8 @@ class Store:
         (self.root / eid / "states").mkdir(parents=True)
         (self.root / eid / "cache").mkdir()
         meta = dict(status="running", n_points=n_points, d_model=d_model, n_tokens=0, error=None,
-                    created=now.isoformat(timespec="seconds"))
+                    created=now.isoformat(timespec="seconds"),
+                    owner=dict(pid=os.getpid(), host=socket.gethostname(), started=now.isoformat(timespec="seconds")))
         self._write(eid, {"spec": spec.to_dict(), "meta": meta})
         return eid
 
@@ -171,10 +186,11 @@ class Store:
                 doc = self._read(d.name)
                 s, m = doc["spec"], doc["meta"]
                 row = dict(name=s["name"], type=s["type"], model=s["model"], status=m["status"],
-                           n_tokens=m["n_tokens"], created=m["created"], error=m["error"])
+                           n_tokens=m["n_tokens"], created=m["created"], error=m["error"],
+                           replay_of=s.get("replay_of"))
             except (ValueError, KeyError, OSError):  # unreadable: still listed, so it can be deleted
                 row = dict(name=d.name, type=None, model=None, status="corrupt", n_tokens=0, created=None,
-                           error="experiment.json is unreadable")
+                           error="experiment.json is unreadable", replay_of=None)
             out.append(dict(id=d.name, bytes=sum(f.stat().st_size for f in d.rglob("*") if f.is_file()), **row))
         return out
 
@@ -182,11 +198,33 @@ class Store:
         self._update_meta(eid, status=status, error=error)
 
     def mark_interrupted(self) -> list[str]:
-        ids = [e["id"] for e in self.list() if e["status"] == "running"]
+        ids = []
+        for e in self.list():
+            if e["status"] != "running":
+                continue
+            o = self.live_owner(e["id"])
+            # an owner with this very pid is a run left by an earlier process that had the same pid
+            if o is not None and not (o.get("host") == socket.gethostname() and o.get("pid") == os.getpid()):
+                continue
+            ids.append(e["id"])
         for eid in ids:
             self._reconcile(eid)
             self.set_status(eid, "interrupted")
         return ids
+
+    def live_owner(self, eid: str) -> dict | None:
+        """The owner of a running experiment when it may still be alive: on this host its process exists; on
+        another host it is unknown, so counted alive. None when not running, no owner is recorded, or it is dead."""
+        try:
+            m = self.meta(eid)
+        except (ValueError, KeyError, OSError):
+            return None
+        o = m.get("owner")
+        if m.get("status") != "running" or not o:
+            return None
+        if o.get("host") != socket.gethostname():
+            return o
+        return o if _pid_alive(o.get("pid")) else None
 
     def _reconcile(self, eid: str) -> None:
         """After a crash, cut tokens.jsonl and every L{k}.bin back to the rows all of them hold completely."""

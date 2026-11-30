@@ -71,6 +71,7 @@ class SpecIn(BaseModel):
     temperature: float = 0.7
     seed: int = 0
     pool: list[str] = []
+    replay_of: str | None = None  # accepted so a spec round-trips; a capture request never sets it (see create)
 
 
 class LabelIn(BaseModel):
@@ -348,7 +349,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         """(spec or None, error sentences, estimated tokens, bytes, free bytes)."""
         free = free_bytes(store.root)
         try:
-            spec = ExperimentSpec.from_dict(SpecIn.model_validate(body).model_dump())
+            spec = ExperimentSpec.from_dict({**SpecIn.model_validate(body).model_dump(), "replay_of": None})
         except ValidationError as e:
             return None, _sentences(e.errors(), "experiment"), 0, 0, free
         count = lambda text: len(rt.encode(text))
