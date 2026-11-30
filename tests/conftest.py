@@ -7,6 +7,21 @@ import torch
 from latent_views.store import ExperimentSpec, SetSpec, Store, TokenRow
 
 
+@pytest.fixture(autouse=True)
+def cpu_unless_gpu(request, monkeypatch):
+    """Tests not marked gpu run analysis and discovery on the CPU (safe while another process uses the GPU), and
+    fail if they start CUDA anyway."""
+    if request.node.get_closest_marker("gpu"):
+        yield
+        return
+    from latent_views import analysis, discovery
+    monkeypatch.setattr(analysis, "DEVICE", "cpu")
+    monkeypatch.setattr(discovery, "DEVICE", "cpu")
+    before = torch.cuda.is_initialized()
+    yield
+    assert before or not torch.cuda.is_initialized(), "a test not marked gpu started CUDA"
+
+
 @pytest.fixture(scope="session")
 def rt():
     if not torch.cuda.is_available():
