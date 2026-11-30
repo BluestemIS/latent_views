@@ -652,7 +652,9 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         except sources.FindingError as e:
             raise HTTPException(400, str(e))
         key = finding.key()
-        if sources.load(store, eid, key) is not None:
+        hit = sources.load(store, eid, key)
+        # another finding stored under this key would be a key collision: recompute rather than serve it
+        if hit is not None and hit.get("finding") == finding.to_dict():
             return {"key": key, "cached": True}
         try:
             jobs.start_sources(eid, finding, members, "direct")
@@ -696,15 +698,25 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
 
     @app.get("/api/experiments/{eid}/sources")
     def list_sources(eid: str):
-        """[{key, finding, has_ablation}] for every computed result, by key."""
+        """[{key, finding, has_ablation, stale}] for every computed result, by key. stale: its finding no longer
+        resolves to this key (a label edited or deleted, a cluster changed by a discovery re-run), so a POST for
+        that finding would not return it."""
+        paths = sorted(store.cache_dir(known(eid)).glob("sources-*.json"))
+        ds = dataset(eid) if paths else None
         out = []
-        for p in sorted(store.cache_dir(known(eid)).glob("sources-*.json")):
+        for p in paths:
             key = p.name[len("sources-"):-len(".json")]
             try:
                 doc = json.loads(p.read_text())
-            except (OSError, ValueError):
+                f = sources.Finding.from_dict(doc["finding"])
+            except (OSError, ValueError, KeyError, TypeError):
                 continue
-            out.append({"key": key, "finding": doc.get("finding"), "has_ablation": "F_clean" in doc})
+            try:
+                current, _ = sources.resolve(ds, store, eid, f.kind, f.layer, f.name, f.variant, f.k, f.cluster)
+                stale = current.key() != key or current.to_dict() != doc["finding"]
+            except sources.FindingError:
+                stale = True
+            out.append({"key": key, "finding": doc["finding"], "has_ablation": "F_clean" in doc, "stale": stale})
         return out
 
     @app.get("/api/experiments/{eid}/labels")

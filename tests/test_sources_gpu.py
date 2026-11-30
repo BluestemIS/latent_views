@@ -303,18 +303,19 @@ def test_api_direct_then_ablate(rt, small_real):
     for p in store.cache_dir(eid).glob("sources-set-L7-b*"):
         p.unlink()
     r = client.post(base, json={"kind": "set", "layer": 7, "name": "B"})
-    assert r.status_code == 202 and r.json() == {"key": "set-L7-b"}
+    assert r.status_code == 202 and r.json() == {"key": "set-L7-b-df7e70e5"}
     s = wait()
     assert s["error"] is None and s["done"] == s["total"] > 0
-    d = client.get(f"{base}/set-L7-b").json()
+    d = client.get(f"{base}/set-L7-b-df7e70e5").json()
     _check_sum(d)
     assert all(c["ablation"] is None for c in d["components"])
-    assert client.post(base, json={"kind": "set", "layer": 7, "name": "B"}).json() == {"key": "set-L7-b",
+    assert client.post(base, json={"kind": "set", "layer": 7, "name": "B"}).json() == {"key": "set-L7-b-df7e70e5",
                                                                                       "cached": True}
-    assert client.post(f"{base}/set-L7-b/ablate", json={"top": 3}).status_code == 202
+    assert client.post(f"{base}/set-L7-b-df7e70e5/ablate", json={"top": 3}).status_code == 202
     s = wait()
     assert s["error"] is None
-    a = client.get(f"{base}/set-L7-b").json()
+    a = client.get(f"{base}/set-L7-b-df7e70e5").json()
     assert a["ablation_top"] == 3 and sum(c["ablation"] is not None for c in a["components"]) == 3
     assert a["F_clean"] == pytest.approx(a["F"], rel=3e-2)
-    assert {"key": "set-L7-b", "finding": a["finding"], "has_ablation": True} in client.get(base).json()
+    assert {"key": "set-L7-b-df7e70e5", "finding": a["finding"], "has_ablation": True,
+            "stale": False} in client.get(base).json()

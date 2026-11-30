@@ -42,9 +42,11 @@ class Finding:
         if self.kind == "cluster":
             return (f"cluster-{_slug(self.variant or '')}-k{self.k}-L{self.layer}-c{self.cluster}-"
                     f"{(self.members_hash or '')[:10]}")
+        # the slug loses case, punctuation and non-ASCII names; a hash of the exact name keeps them apart
+        name = f"{_slug(self.name)}-{hashlib.sha256(self.name.encode()).hexdigest()[:8]}"
         if self.kind == "label":
-            return f"label-L{self.layer}-{_slug(self.name)}-{(self.spans_hash or '')[:10]}"
-        return f"set-L{self.layer}-{_slug(self.name)}"
+            return f"label-L{self.layer}-{name}-{(self.spans_hash or '')[:10]}"
+        return f"set-L{self.layer}-{name}"
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -671,25 +671,26 @@ def test_sources_direct_job_and_get(setup, monkeypatch):
     calls = fake_sources(monkeypatch)
     base = f"/api/experiments/{eid}/sources"
     assert client.get(base).json() == []
-    assert client.get(f"{base}/set-L2-a").json() == {"detail": "not run"}
+    assert client.get(f"{base}/set-L2-a-559aead0").json() == {"detail": "not run"}
     r = client.post(base, json={"kind": "set", "layer": 2, "name": "A"})
-    assert r.status_code == 202 and r.json() == {"key": "set-L2-a"}
+    assert r.status_code == 202 and r.json() == {"key": "set-L2-a-559aead0"}
     s = wait_idle(client)
     assert s["error"] is None and s["eid"] == eid and (s["done"], s["total"]) == (1, 1)
-    assert calls == [("direct", "set-L2-a", 4 * 2 * 6)]
-    got = client.get(f"{base}/set-L2-a").json()
+    assert calls == [("direct", "set-L2-a-559aead0", 4 * 2 * 6)]
+    got = client.get(f"{base}/set-L2-a-559aead0").json()
     assert got["F"] == 1.0 and got["finding"]["name"] == "A" and got["finding"]["layer"] == 2
     r = client.post(base, json={"kind": "set", "layer": 2, "name": "A"})
-    assert r.status_code == 200 and r.json() == {"key": "set-L2-a", "cached": True}
+    assert r.status_code == 200 and r.json() == {"key": "set-L2-a-559aead0", "cached": True}
     assert len(calls) == 1  # no second job
-    assert client.get(base).json() == [{"key": "set-L2-a", "finding": got["finding"], "has_ablation": False}]
+    assert client.get(base).json() == [{"key": "set-L2-a-559aead0", "finding": got["finding"], "has_ablation": False,
+                                        "stale": False}]
     for top in (0, 61):
-        assert client.post(f"{base}/set-L2-a/ablate", json={"top": top}).status_code == 400
-    r = client.post(f"{base}/set-L2-a/ablate", json={"top": 3})
-    assert r.status_code == 202 and r.json() == {"key": "set-L2-a"}
+        assert client.post(f"{base}/set-L2-a-559aead0/ablate", json={"top": top}).status_code == 400
+    r = client.post(f"{base}/set-L2-a-559aead0/ablate", json={"top": 3})
+    assert r.status_code == 202 and r.json() == {"key": "set-L2-a-559aead0"}
     assert wait_idle(client)["error"] is None
-    assert calls[-1] == ("ablate", "set-L2-a", 3)
-    assert client.get(f"{base}/set-L2-a").json()["F_clean"] == 0.9
+    assert calls[-1] == ("ablate", "set-L2-a-559aead0", 3)
+    assert client.get(f"{base}/set-L2-a-559aead0").json()["F_clean"] == 0.9
     assert client.get(base).json()[0]["has_ablation"] is True
     assert client.get(f"{base}/..%2Fexperiment").status_code in (400, 404)
     assert client.get("/api/experiments/nope/sources").status_code == 404
@@ -715,7 +716,7 @@ def test_sources_bad_finding_400(setup, monkeypatch):
 def test_ablate_before_direct_409(setup, monkeypatch):
     client, store, eid = setup
     calls = fake_sources(monkeypatch)
-    r = client.post(f"/api/experiments/{eid}/sources/set-L2-a/ablate", json={"top": 20})
+    r = client.post(f"/api/experiments/{eid}/sources/set-L2-a-559aead0/ablate", json={"top": 20})
     assert r.status_code == 409 and r.json()["detail"] == "Run direct contribution first."
     assert calls == []
 
@@ -732,9 +733,10 @@ def test_sources_busy_409(setup, monkeypatch):
     try:
         r = client.post(base, json={"kind": "set", "layer": 3, "name": "A"})
         assert r.status_code == 409 and "already running" in r.json()["detail"]
-        assert client.post(f"{base}/set-L2-a/ablate", json={"top": 5}).status_code == 409
+        assert client.post(f"{base}/set-L2-a-559aead0/ablate", json={"top": 5}).status_code == 409
         # reading results and a cached POST never wait for the job
-        assert client.get(f"{base}/set-L2-a").status_code == 200 and client.get(base).status_code == 200
+        assert client.get(f"{base}/set-L2-a-559aead0").status_code == 200
+        assert client.get(base).status_code == 200
         assert client.post(base, json={"kind": "set", "layer": 2, "name": "A"}).json()["cached"] is True
     finally:
         gate.set()
@@ -767,8 +769,8 @@ def test_sources_other_model_409(tmp_path, make_experiment, monkeypatch):
     assert r.json()["detail"] == f"This experiment was captured with {other}; the server runs {MODEL}."
     from latent_views import sources
     sources.save(store, eid, sources.Finding("set", 2, "A"), {"F": 1.0, "cap": 200, "baseline_cap": 100})
-    np.savez(sources.means_path(store, eid, "set-L2-a"), x=np.zeros(1))
-    r = client.post(f"/api/experiments/{eid}/sources/set-L2-a/ablate", json={"top": 3})
+    np.savez(sources.means_path(store, eid, "set-L2-a-559aead0"), x=np.zeros(1))
+    r = client.post(f"/api/experiments/{eid}/sources/set-L2-a-559aead0/ablate", json={"top": 3})
     assert r.status_code == 409 and "captured with" in r.json()["detail"]
     assert calls == []
 
@@ -794,6 +796,7 @@ def test_label_edit_makes_result_stale(setup, monkeypatch):
     wait_idle(client)
     assert client.get(f"{base}/{k2}").status_code == 200
     assert [c[:2] for c in calls] == [("direct", k1), ("direct", k2)]
+    assert {d["key"]: d["stale"] for d in client.get(base).json()} == {k1: True, k2: False}
 
 
 def test_rerun_discovery_makes_cluster_result_stale(setup, monkeypatch):
@@ -822,3 +825,50 @@ def test_rerun_discovery_makes_cluster_result_stale(setup, monkeypatch):
     r = client.post(f"{base}/{k1}/ablate", json={"top": 3})
     assert r.status_code == 409 and "changed" in r.json()["detail"]
     assert [x[:2] for x in calls] == [("direct", k1), ("direct", k2)]
+
+
+@pytest.mark.parametrize("names", [("A", "a"), ("喜び", "悲しみ"), ("C++", "C#")])
+def test_similar_set_names_get_own_results(tmp_path, make_experiment, monkeypatch, names):
+    """Set names that slug alike have their own keys and results: the second is never served the first's."""
+    store = Store(tmp_path / "d")
+    eid, _ = make_experiment(store, sets={n: [f"question {i}" for i in range(4)] for n in names})
+    client = TestClient(server.make_app(stub_rt(), store))
+    calls = fake_sources(monkeypatch)
+    base = f"/api/experiments/{eid}/sources"
+    keys = []
+    for n in names:
+        r = client.post(base, json={"kind": "set", "layer": 2, "name": n})
+        assert r.status_code == 202 and "cached" not in r.json(), (n, r.json())
+        keys.append(r.json()["key"])
+        assert wait_idle(client)["error"] is None
+    assert keys[0] != keys[1] and len(calls) == 2
+    for n, k in zip(names, keys):
+        assert client.get(f"{base}/{k}").json()["finding"]["name"] == n
+
+
+def test_cache_hit_requires_same_finding(setup, monkeypatch):
+    """A stored result under the key whose finding differs (a key collision) is not served: the job runs."""
+    from latent_views import sources
+    client, store, eid = setup
+    calls = fake_sources(monkeypatch)
+    key = sources.Finding("set", 2, "A").key()
+    other = {"kind": "set", "layer": 2, "name": "not A", "variant": None, "k": None, "cluster": None,
+             "spans_hash": None, "members_hash": None}
+    (store.cache_dir(eid) / f"sources-{key}.json").write_text(json.dumps({"finding": other, "F": 7.0}))
+    r = client.post(f"/api/experiments/{eid}/sources", json={"kind": "set", "layer": 2, "name": "A"})
+    assert r.status_code == 202 and r.json() == {"key": key}
+    wait_idle(client)
+    assert len(calls) == 1 and client.get(f"/api/experiments/{eid}/sources/{key}").json()["F"] == 1.0
+
+
+def test_sources_pooled_other_model_409(tmp_path, make_experiment, monkeypatch):
+    """An experiment pooling one captured with another model cannot be replayed: 409, no job."""
+    store = Store(tmp_path / "d")
+    other = "Qwen/Qwen3-1.7B"
+    pid, _ = make_experiment(store, name="other", model=other)
+    eid, _ = make_experiment(store, name="pools", pool=[pid], seed=1)
+    client = TestClient(server.make_app(stub_rt(), store))
+    calls = fake_sources(monkeypatch)
+    r = client.post(f"/api/experiments/{eid}/sources", json={"kind": "set", "layer": 2, "name": "A"})
+    assert r.status_code == 409 and other in r.json()["detail"]
+    assert calls == [] and client.get("/api/job").json()["stage"] is None

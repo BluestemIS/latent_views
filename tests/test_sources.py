@@ -13,7 +13,7 @@ def test_resolve_set_and_label(synthetic_store):
     store, eid, _ = synthetic_store
     ds = Dataset.open(store, eid)
     f, m = resolve(ds, store, eid, "set", 3, name="A")
-    assert f.key() == "set-L3-a"
+    assert f.key() == "set-L3-a-559aead0"
     assert np.array_equal(m, np.flatnonzero((ds.tokens.set == 0) & ds.generated()))
     store.save_labels(eid, [{"name": "first", "spans": [[0, 3, 5], [1, 0, 4]]}])
     ds = Dataset.open(store, eid)
@@ -139,7 +139,7 @@ def test_save_load_roundtrip(tmp_path, make_experiment):
     save(store, eid, f, {"F": 1.5, "rows": [1, 2]})
     got = load(store, eid, f.key())
     assert got["F"] == 1.5 and got["rows"] == [1, 2] and Finding.from_dict(got["finding"]) == f
-    assert (store.cache_dir(eid) / "sources-set-L3-a.json").exists()
+    assert (store.cache_dir(eid) / "sources-set-L3-a-559aead0.json").exists()
 
 
 def _check_size(ds, store, m, L):
@@ -286,3 +286,10 @@ def test_ablate_records_tested_count(synthetic_store, monkeypatch):
     monkeypatch.setattr(sources, "forward", fake_forward)
     a = sources.ablate(rt, ds, store, eid, f, m, top=20)
     assert a["ablation_top"] == 1 and a["F_clean"] == pytest.approx(F, rel=1e-3)
+
+
+def test_names_that_slug_alike_get_distinct_keys():
+    for a, b in [("A", "a"), ("喜び", "悲しみ"), ("C++", "C#")]:
+        assert Finding("set", 2, a).key() != Finding("set", 2, b).key()
+        la, lb = (Finding("label", 2, n, spans_hash="0" * 64).key() for n in (a, b))
+        assert la != lb
