@@ -1016,7 +1016,9 @@ def test_sources_tab(browser, app_with_sources):
         assert "L2.H0" in first.inner_text() and "name mover" in first.inner_text() and "45%" in first.inner_text()
         assert "not tested" in first.inner_text()
         assert pg.locator("#src-depth g.depth-layer").count() == 3  # decoder layers 0..2
-        assert pg.is_visible("text=Direct contribution misses indirect effects; ablation counts them.")
+        assert pg.is_visible("text=Direct contribution misses indirect effects; ablation counts them, net of how much "
+                             "the other tokens move.")
+        assert pg.is_hidden("#src-warning")  # not sampled
         pg.click("#src-all")
         assert pg.locator("#src-list li").count() == n_comps
         first.locator("button:has-text('Look closer in llm_tools')").click()
@@ -1039,6 +1041,77 @@ def test_sources_tab(browser, app_with_sources):
         pg.click("#tab-map")
         tab_active(pg, "map")
     check(browser, app, act)
+
+
+def test_sources_job_disables_buttons_and_409_keeps_result(browser, app_with_sources, monkeypatch):
+    """While a sources job started from this page runs, every "What produces this?" button is disabled (with the
+    reason as its title) and enabled again when it ends; the sampled result's warning shows above the list. A 409 from
+    POST /sources leaves the result shown in place, with the server's sentence as its note."""
+    import numpy as np
+    from latent_views import sources
+    app, store, eid, finding, reset = app_with_sources
+    gate = threading.Event()
+    warning = ("The sampled runs give a finding size far from the whole finding's (F = 2, whole: 5); read the shares "
+               "with care.")
+
+    def direct(rt, ds, store_, eid_, finding_, members, progress=lambda d, t: None, **kw):
+        gate.wait(20)
+        progress(1, 1)
+        np.savez(sources.means_path(store_, eid_, finding_.key()), x=np.zeros(1))
+        return {"finding": finding_.to_dict(), **fake_sources_result(), "sampled": True, "F_all": 5.0,
+                "warning": warning}
+    monkeypatch.setattr(sources, "direct", direct)
+    refusal = "A job is running (experiment 'x', capture) and holds the GPU; wait for it to finish."
+
+    def act(pg, url, w):
+        reset()
+        gate.clear()
+        for p in store.cache_dir(eid).glob("sources-label-*"):
+            p.unlink()
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.fill("#layer", "3")
+        pg.dispatch_event("#layer", "input")
+        view_shown(pg)
+        pg.wait_for_selector("#readout button.src-open", state="attached")
+        pg.locator("#readout button.src-open").first.click()  # set A: a saved result
+        pg.wait_for_selector("#src-list li")
+        assert "set A" in pg.inner_text("#src-head")
+
+        def refuse(route):
+            if route.request.method == "POST":
+                route.fulfill(status=409, content_type="application/json", body=json.dumps({"detail": refusal}))
+            else:
+                route.continue_()
+        pg.route(f"**/api/experiments/{eid}/sources", refuse)
+        pg.click("#tab-map")
+        pg.locator("#labels button.src-open").first.click()  # label lab: refused
+        tab_active(pg, "sources")
+        pg.wait_for_function("t => document.getElementById('src-ablate-note').textContent.includes(t)", arg=refusal)
+        assert "set A" in pg.inner_text("#src-head") and pg.is_visible("#src-body")
+        assert pg.locator("#src-list li").count() > 0 and "L2.H0" in pg.locator("#src-list li").first.inner_text()
+        pg.unroute(f"**/api/experiments/{eid}/sources")
+
+        pg.click("#tab-map")
+        pg.locator("#labels button.src-open").first.click()  # label lab: a direct job, held by the gate
+        tab_active(pg, "sources")
+        pg.wait_for_function("document.getElementById('src-status').textContent.includes('Measuring')")
+        pg.click("#tab-map")
+        btns = pg.locator(".src-open")
+        assert btns.count() >= 2
+        for i in range(btns.count()):
+            assert btns.nth(i).is_disabled(), i
+            if btns.nth(i).is_visible():
+                assert btns.nth(i).get_attribute("title") == "A sources job is running"
+        gate.set()
+        pg.wait_for_function("[...document.querySelectorAll('.src-open')].every(b => !b.disabled)", timeout=10000)
+        assert pg.locator("#labels button.src-open").first.get_attribute("title") != "A sources job is running"
+        pg.click("#tab-sources")
+        pg.wait_for_function("document.getElementById('src-head').textContent.includes('label lab')")
+        assert pg.is_visible("#src-warning") and pg.inner_text("#src-warning") == warning
+        assert pg.locator("#src-warning + #src-list-head").count() == 1  # above the list
+    check(browser, app, act, allow=("status of 409",))
 
 
 def test_sources_tab_hidden_without_results(browser, app):

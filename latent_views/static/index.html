@@ -147,10 +147,11 @@
             <button id="src-ablate" type="button">Test the top 20 by ablation</button>
             <span id="src-ablate-note" class="note small" aria-live="polite"></span>
           </div>
+          <p id="src-warning" class="note small" role="status" hidden></p>
           <h4 id="src-list-head">Components, by size of direct share</h4>
           <ul id="src-list" class="plain"></ul>
           <button id="src-all" type="button" class="link" hidden></button>
-          <p class="src-note small"><b>Direct contribution misses indirect effects; ablation counts them.</b>
+          <p class="src-note small"><b>Direct contribution misses indirect effects; ablation counts them, net of how much the other tokens move.</b>
             Direct share: what a component writes along the finding's direction, against the average token. Ablation:
             how much of the finding disappears when the component is replaced by its mean.</p>
         </div>

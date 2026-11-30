@@ -12,8 +12,9 @@ const LAYER0 = 'At layer 0 the only component is the embedding.';
 const STALE = 'the finding has changed since; run it again';
 const KIND = { linear: 'linear head', full: 'full head', mlp: 'MLP', embedding: 'embedding' };
 const TOOL = { linear: 'DeltaNet memory (port 8793)', full: 'head atlas (port 8796)', mlp: 'minimal pairs (port 8797)' };
-const DISAGREE = 'Direct share and ablation effect differ by more than half of the larger: the component acts mostly ' +
-  'through later components, or what it writes directly is undone later.';
+const DISAGREE = 'Direct share and ablation effect differ by more than half of the larger (which is at least 3% of the ' +
+  'finding): the component acts mostly through later components, or what it writes directly is undone later.';
+const RUNNING = 'A sources job is running';
 
 // a number as shown: 3 significant figures, no exponent for big ones
 const num = (x) => (x == null || !Number.isFinite(x) ? '?' : Math.abs(x) >= 100 ? x.toFixed(0) : x.toPrecision(3));
@@ -48,14 +49,33 @@ export function createSources(ctx) {
     const b = el('button', `${cls} src-open`, 'What produces this?');
     b.type = 'button';
     if (body.layer == null) b.classList.add('follow');
+    else b.dataset.layer = String(body.layer);
     setLayerState(b, body.layer ?? S.layer);
     b.addEventListener('click', () => open({ ...body, layer: body.layer ?? S.layer }));
     return b;
   }
 
+  // hidden at layer 0; disabled while a sources job this page started runs (a second one would be refused)
   function setLayerState(b, layer) {
     b.hidden = layer < 1;
-    b.title = layer < 1 ? LAYER0 : 'Which heads and MLPs write this finding at this layer (opens the Sources tab)';
+    b.disabled = Boolean(R.running);
+    b.title = layer < 1 ? LAYER0 : R.running ? RUNNING
+      : 'Which heads and MLPs write this finding at this layer (opens the Sources tab)';
+  }
+
+  function syncButtons() {
+    for (const b of document.querySelectorAll('.src-open')) {
+      setLayerState(b, b.classList.contains('follow') ? S.layer : Number(b.dataset.layer));
+    }
+    for (const b of document.querySelectorAll('.src-again')) {
+      b.disabled = Boolean(R.running);
+      b.title = R.running ? RUNNING : '';
+    }
+  }
+
+  function setRunning(run) {
+    R.running = run;
+    syncButtons();
   }
 
   function layerChanged() {
@@ -65,7 +85,11 @@ export function createSources(ctx) {
   // ---- opening a finding -------------------------------------------------------------------------------------------
 
   async function open(body) {
+    if (R.running) return; // the buttons are disabled meanwhile
     const eid = S.eid, my = ++seq;
+    // what was shown, restored if the server refuses to start a job (409: another job holds the GPU)
+    const prev = { key: R.key, body: R.body, result: R.result, stale: R.stale, status: R.status, msg: R.msg,
+      showAll: R.showAll, note: R.note, copied: new Map(R.copied) };
     Object.assign(R, { body, key: null, result: null, stale: false, status: 'loading', showAll: false, note: '',
       msg: `Looking up ${fullName(body)}…` });
     R.copied.clear();
@@ -76,14 +100,21 @@ export function createSources(ctx) {
       r = await api(`api/experiments/${enc(eid)}/sources`, { method: 'POST', body });
     } catch (e) {
       if (my !== seq || eid !== S.eid) return;
-      Object.assign(R, { status: 'error', msg: e.message });
+      if (e.status === 409) {
+        // refused (another job holds the GPU): the previous finding stays, with the refusal as its note
+        Object.assign(R, prev);
+        if (prev.status === 'ok' && prev.result) R.note = e.message;
+        else Object.assign(R, { status: 'error', msg: e.message });
+      } else {
+        Object.assign(R, { status: 'error', msg: e.message });
+      }
       render();
       return;
     }
     if (my !== seq || eid !== S.eid) return;
     R.key = r.key;
     if (r.cached) { loadResult(r.key, false); return; }
-    R.running = { eid, key: r.key, what: 'direct', since: Date.now(), seen: false };
+    setRunning({ eid, key: r.key, what: 'direct', since: Date.now(), seen: false });
     R.status = 'running';
     render();
     refreshSaved();
@@ -134,7 +165,7 @@ export function createSources(ctx) {
       if (ended != null && ended === S.eid) refreshSaved(); // a job started elsewhere
       return;
     }
-    R.running = null;
+    setRunning(null);
     if (run.eid !== S.eid) return;
     refreshSaved();
     if (run.key !== R.key) return;
@@ -164,7 +195,7 @@ export function createSources(ctx) {
       render();
       return;
     }
-    R.running = { eid, key, what: 'ablate', top, since: Date.now(), seen: false };
+    setRunning({ eid, key, what: 'ablate', top, since: Date.now(), seen: false });
     render();
     ctx.pollJob();
   }
@@ -197,8 +228,10 @@ export function createSources(ctx) {
       li.append(view, el('span', 'muted small', e.has_ablation ? ' · direct and ablation' : ' · direct'));
       if (e.stale) {
         li.append(el('span', 'small', ` · ${STALE}`));
-        const again = el('button', 'link', 'run again');
+        const again = el('button', 'link src-again', 'run again');
         again.type = 'button';
+        again.disabled = Boolean(R.running);
+        if (R.running) again.title = RUNNING;
         again.addEventListener('click', () => open(bodyOf(e.finding)));
         li.append(' ', again);
       }
@@ -241,6 +274,9 @@ export function createSources(ctx) {
     $('#src-body').hidden = !res;
     if (!res) return;
     renderHead(res);
+    const warn = $('#src-warning');
+    warn.textContent = res.warning || '';
+    warn.hidden = !res.warning;
     drawDepth(res);
     renderAblateControls(res, run);
     renderList(res);
@@ -258,8 +294,10 @@ export function createSources(ctx) {
     head.className = R.stale ? 'stale' : '';
     head.append(el('h2', 'src-title', `What produces ${name(f)} at ${layerName(res.layer)}`));
     if (R.stale) {
-      const again = el('button', 'secondary mini', 'Run again');
+      const again = el('button', 'secondary mini src-again', 'Run again');
       again.type = 'button';
+      again.disabled = Boolean(R.running);
+      if (R.running) again.title = RUNNING;
       again.addEventListener('click', () => open(bodyOf(f)));
       head.append(line('note small', `This result is stale: ${STALE}. `, again));
     }
@@ -281,9 +319,10 @@ export function createSources(ctx) {
     head.append(line('small', 'Direct shares of all components: ', acc));
     if (res.ablation_top) {
       const skipped = (res.ablation_skipped || []).includes('embed') ? ' The embedding is not ablated.' : '';
+      const net = res.ablation_nonmembers_used ? ', net of how much their other tokens move' : '';
       head.append(line('small', `Ablation: the top ${res.ablation_top} components by direct share, each replaced by ` +
         `its mean over the baseline tokens, on ${res.ablation_runs} member runs (where the finding measures ` +
-        `${num(res.F_clean)}).${skipped}`));
+        `${num(res.F_clean)})${net}.${skipped}`));
     }
   }
 
@@ -400,7 +439,10 @@ export function createSources(ctx) {
       bars.appendChild(d);
       if (c.ablation) {
         const a = el('span', 'src-abl tested');
-        a.title = `Ablation effect: ${num(c.ablation.effect)} of the finding's ${num(res.F_clean)} on the tested runs`;
+        const ab = c.ablation;
+        a.title = `Ablation effect: ${num(ab.effect)} of the finding's ${num(res.F_clean)} on the tested runs` +
+          (ab.baseline_shift != null ? ` (the members moved ${num(ab.member_shift)}, the other tokens ` +
+            `${num(ab.baseline_shift)})` : '');
         a.append(el('span', 'muted small src-lab', 'ablation'), bar(c.ablation.frac, max, 'abl'),
           el('span', 'src-pct', pct(c.ablation.frac)));
         bars.appendChild(a);
