@@ -104,6 +104,8 @@ experiment on the same model in the same data directory.
   and labels, and the nearest atlas groups. A cluster can be colored on the map or saved as a label.
 - **Labels:** select generated text or lasso points to make a label; a label is a group like a set (coloring,
   separability).
+- **Sources:** which heads and MLPs write a finding (a set, a hand label or a stable cluster) at its layer; opened
+  from "What produces this?" next to the finding. See [Sources](#sources).
 
 ## Reading the map honestly
 
@@ -133,6 +135,51 @@ hide separation that is.
   **mixed**. The thresholds were set on the full discovery starter below. "Sets" only means something when an
   experiment has several sets of different kinds, as the discovery starter has: a one- or two-set experiment never
   shows a mode. Discovery files written before this rule are re-tagged from their members when first loaded.
+
+## Sources
+
+A finding (a set, a hand label or a stable discovery cluster, at a layer L ≥ 1) is a group of generated tokens whose
+states sit apart from the rest. Sources asks which parts of the model put them there. The finding's direction u is
+the unit vector from the mean of all generated states to the members' mean at L, and its size F is the members'
+mean projection on u minus the average generated token's. Each component before L (the embedding, every attention
+head, every MLP) gets a number in the same units. Two methods:
+
+- **Direct contribution.** One teacher-forced replay per stored run records what each head and MLP writes into the
+  residual stream. A component's share is its mean write along u over the member tokens minus its mean over the
+  baseline tokens. The residual at L is the sum of these writes, so the shares of all components add up to F; the
+  page shows the remainder ("rounding", from bf16 in the replay). This is exact bookkeeping, not a causal claim: a
+  head's write can depend on what earlier components wrote, and a component that only feeds later ones gets no
+  direct credit.
+- **Mean ablation** of the top components by |direct share|. Each one in turn is replaced at every position by its
+  mean over the baseline tokens, and the run is replayed to L. The effect is how much the members' projection on u
+  drops, minus how much the other tokens' projection drops (the non-member tokens of the tested runs plus up to 16
+  runs without members), so a component that moves every token alike removes nothing of the finding. Effects are
+  given as fractions of the finding's size on the tested runs (F_clean). A component is flagged "direct ≠ ablation"
+  when the two fractions differ by more than half of the larger, and the larger is at least 3% of the finding.
+  The embedding is not ablated.
+
+**Caps.** Direct uses at most 200 runs: if the experiment has more, the member side is up to 200 runs with members
+(seeded) and the baseline a seeded sample of 100 runs from all runs with generated tokens; the page then shows the
+sampled F next to the whole finding's (F_all) and warns if they are far apart (a ratio outside 0.5–2). Ablation
+tests the top 20 by default (1–60) on up to 32 of those member runs (seeded). Both run as a job holding the model's
+lock, like a capture.
+
+**Reading the page.** The head gives F, the runs used and how much of F the shares account for. The depth chart has
+one row per layer, attention and MLP shares as fractions of F, positive to the right of zero and negative to the
+left. The list is every component by |direct share|, with its atlas label from llm_tools where there is one, and
+after an ablation a second bar with its effect. Things to keep in mind:
+
+- A share is a contribution to the difference from the average token along one direction, not to the members'
+  states as such. Negative shares are components that pull the members back toward the average.
+- Ablation is one intervention (a mean, not zero or a resample) on a few dozen runs with one seed. It moves
+  everything downstream, and the replaced activation can be unlike anything the model saw; subtracting the other
+  tokens' shift removes uniform shifts, not shifts specific to member tokens. Effects of different components do not
+  add up.
+- A flag says the two measures disagree, not which one is right. A large ablation effect with a small direct share
+  usually means the component acts through later components.
+- "Look closer in llm_tools" copies the component and a member run's prompt, for the llm_tools view that fits its
+  kind: DeltaNet memory for a linear-attention head, the head atlas for a full-attention head, minimal pairs for an
+  MLP.
 
 ## First results (unsloth/Qwen3.5-2B)
 
@@ -216,6 +263,57 @@ estimated at 87,080 tokens and 8.9 GB). Clusters at k = 32, layers 12 and 18:
     37%. Arguably a topic; it is tagged mode because it spans sets.
 - **Repetition loops have their own clusters** (tagged topic, as they come from a few runs each): "Error: The username
   must be a string." repeated, "Can you help me write a futaba?" repeated, "Chapter 1: The Introduction" repeated.
+
+**Sources of two modes** (run on 2026-11-30 on the full discovery experiment above through the code the server's
+jobs use, on an otherwise idle RTX 5070 Ti; results are in the experiment's cache as `sources-cluster-token-k32-*.json`
+and show in its Sources tab). Both findings are k = 32 clusters. With 624 runs the direct pass is sampled, but each
+cluster has fewer than 200 member runs, so every member token is counted; the baseline is a sample of 100 runs
+(12,186 generated tokens). Percentages are fractions of F.
+
+| | addressing the user (L12 cluster 21) | poetic register (L18 cluster 12) |
+|---|---|---|
+| members, member runs | 1,942 tokens, 141 runs | 2,624 tokens, 86 runs |
+| F (whole finding F_all) | 1.98 (1.97) | 5.66 (5.66) |
+| shares sum to F within | 0.02% | 0.01% |
+| components | 181 | 275 |
+| embedding | 1.0% | 0.2% |
+| attention, MLP: layers 0–5 | 38.9%, 10.7% | 12.9%, −0.4% |
+| attention, MLP: layers 6–11 | 29.2%, 20.3% | 9.0%, −0.2% |
+| attention, MLP: layers 12–17 | | 51.8%, 26.7% |
+| largest single share | 7.2% (L11.H6, negative) | 7.5% (L17.MLP and L17.H1) |
+| top 10 by size, net | 24.8% | 44.2% |
+| positive, negative shares | 123.7%, −23.7% | 107.9%, −7.9% |
+| direct pass | 219 runs, 6.4 s | 172 runs, 4.4 s |
+| ablation, top 20 | 32 member + 16 other runs, 8.3 s | 32 member + 16 other runs, 4.8 s |
+| F on the ablation's runs (F_clean) | 1.76 | 4.70 |
+| flagged direct ≠ ablation | 5 of 20 | 0 of 20 |
+
+- **Addressing the user is written everywhere below L12.** No component has more than 7.2% of it. Attention does two
+  thirds (68.1%), MLPs a third (31.0%), and layers 0–5 already give half of F (49.6%); the embedding, though the top
+  tokens are words like `Hey` and ` please`, gives 1.0%. The top 10: L11.H6 −7.2%, L11.MLP 6.6%, L11.H7 5.6%,
+  L7.H0 −5.6% (atlas: current token), L10.MLP 5.4%, L5.H15 4.6%, L9.MLP 4.2%, L11.H4 4.1%, L0.MLP 3.8%, L7.H2 3.2%
+  (atlas: duplicate token). Two of the largest, L11.H6 and L7.H0, push the members back toward the average token.
+- **Its ablation disagrees for 5 of the top 20, mostly early MLPs.** L0.MLP has a direct share of 3.8% and an
+  ablation effect of 12.0%; replacing it moves the members by 0.31 along u and the other tokens by 0.10, and the
+  effect is the difference, 0.21. L2.MLP: 2.7% direct, 7.9% ablation (members 0.21, others 0.07). L6.MLP: 2.9% and
+  7.0%. These act on the finding mostly through later components, or the ablation's out-of-range input does more
+  than their normal role; this run cannot tell the two apart. The other way round, L9.MLP writes 4.2% directly but
+  ablating it changes the finding by −1.1% (its write is made up for later), and L5.H15 writes 4.6% against 1.3% by
+  ablation. The late heads agree in sign and roughly in size (L11.H6 −7.2% and −12.9%, L11.H7 5.6% and 9.4%,
+  L11.MLP 6.6% and 6.3%).
+- **The poetic register is written late, and the two methods agree.** Layers 12–17 give 78.5% of F (attention 51.8%,
+  MLP 26.7%), layers 0–11 21.3%, and early MLPs nothing (−0.6% over layers 0–11). The top 10 are the MLPs of
+  layers 14–17 (4.8–7.5% each) and heads in layers 13–17, mostly linear attention (L17.H1 7.5%, L16.H9 5.7%), with
+  one full-attention head against it, L15.H3 −2.3% (atlas: copy suppression). No ablation of the top 20 is flagged;
+  ablation effects are close to the direct shares, mostly a little larger (L17.MLP 7.5% and 8.1%, L16.MLP 6.3% and
+  8.0%). Netting out the other tokens matters here: ablating L14.MLP moves the members by 0.67 and every other token
+  by 0.38, so its effect is 6.2% (direct 4.8%), not the 14% the members' shift alone would give.
+- **What this does and does not show.** For these two clusters it shows where in depth the members' difference from
+  the average token is written, exactly, and that for the poetic register the largest direct writers are also what
+  the finding depends on under mean ablation. It does not show what any of these heads or MLPs compute (only three
+  of the top 10s have an atlas label), that the same components carry the mode in other prompts or at other layers,
+  or that the disagreements at L12 are indirect effects rather than artifacts of the ablation. Ablation used 32
+  member runs, one seed and no error bars; F on those runs (1.76 and 4.70) is 89% and 83% of the direct pass's F.
 
 ## Tests
 
