@@ -1075,3 +1075,16 @@ def test_replay_interrupted_is_deletable(rsetup):
     client = TestClient(server.make_app(replay_rt(), store))  # starting marks runs of dead processes interrupted
     assert store.meta(rep)["status"] == "interrupted"
     assert client.delete(f"/api/experiments/{rep}").status_code == 200
+
+
+def test_delete_source_refused_while_replay_runs(rsetup, monkeypatch):
+    client, store, eid = rsetup
+    gate = threading.Event()
+    monkeypatch.setattr(jobs_mod, "replay_experiment", fake_replay(gate))
+    new = client.post(f"/api/experiments/{eid}/replay").json()["id"]
+    r = client.delete(f"/api/experiments/{eid}")
+    assert r.status_code == 409 and f"The running job replays experiment '{eid}'; wait for it to finish." in r.json()["detail"]
+    gate.set()
+    wait_idle(client)
+    assert client.delete(f"/api/experiments/{eid}").status_code == 200  # a finished replay does not pin its source
+    assert store.meta(new)["status"] == "done"

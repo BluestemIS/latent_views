@@ -102,6 +102,8 @@ class Jobs:
                 raise JobBusy(f"Experiment '{eid}' is the running job; wait for it to finish.")
             if spec is not None and eid in spec.pool:
                 raise JobBusy(f"The running job pools experiment '{eid}'; wait for it to finish.")
+            if spec is not None and spec.replay_of == eid:
+                raise JobBusy(f"The running job replays experiment '{eid}'; wait for it to finish.")
             owner = self.store.live_owner(eid)
             if owner is not None and owner.get("pid") != os.getpid():
                 raise JobBusy(f"Experiment '{eid}' is running under another server (process {owner.get('pid')}); "
