@@ -10,7 +10,7 @@ from latent_views.capture import capture_experiment, n_points
 from latent_views.dataset import Dataset
 from latent_views.sources import (EMBEDDING, FindingError, _ablation_rows, _head_vectors, _project, ablate,
                                   component_means, direct, finding_size, load, means_path, resolve, run_ids,
-                                  sample_rows, save)
+                                  sample_rows, sample_warning, save)
 from latent_views.store import ExperimentSpec, SetSpec, Store
 
 pytestmark = pytest.mark.gpu
@@ -81,7 +81,7 @@ def test_direct_sums_to_F(rt, small_real):
     _check_sum(r)
     _, F_all = finding_size(ds, store, members, 6)
     assert r["runs_used"] == r["runs_total"] == r["runs_baseline"] == 6 and r["runs_members"] == 3
-    assert not r["sampled"]
+    assert not r["sampled"] and r["warning"] is None
     assert r["F"] == pytest.approx(F_all, rel=1e-5)  # every run used: the same rows as the whole finding
     kinds = {c["kind"] for c in r["components"]}
     assert kinds >= {"embedding", "linear", "full", "mlp"}
@@ -119,6 +119,7 @@ def test_direct_single_run_label(rt, small_real):
     u, F_all = finding_size(ds, store, members, 6)
     F_s = h[mem].mean(0, dtype=np.float64) @ u - h[base].mean(0, dtype=np.float64) @ u
     assert r["F"] == pytest.approx(F_s, rel=1e-5) and r["F_all"] == pytest.approx(F_all, rel=1e-9)
+    assert r["warning"] == sample_warning(r["F"], r["F_all"], True)
     # the whole experiment, no cap: also adds up, and is the whole finding's F
     r = direct(rt, ds, store, eid, finding, members)
     _check_sum(r)
@@ -210,8 +211,11 @@ def test_ablate_strong_component(rt, small_real):
     assert next(c for c in a["components"] if c["kind"] == "embedding")["ablation"] is None
     for c in tested:
         ab = c["ablation"]
-        assert set(ab) == {"effect", "frac", "disagree"} and np.isfinite(ab["effect"])
-        assert ab["frac"] == pytest.approx(ab["effect"] / a["F_clean"])
+        assert set(ab) == {"effect", "frac", "disagree", "member_shift", "baseline_shift"}
+        assert np.isfinite(ab["effect"]) and ab["frac"] == pytest.approx(ab["effect"] / a["F_clean"])
+        # set A: every generated token of its runs is a member, so the member-only fallback
+        assert ab["baseline_shift"] is None and ab["effect"] == ab["member_shift"]
+    assert a["ablation_nonmembers_used"] == 0
     top1 = tested[0]
     assert np.sign(top1["ablation"]["effect"]) == np.sign(top1["share"]), top1
     # F_clean (replayed, no intervention) equals the stored states' F over the same member and baseline rows
@@ -228,21 +232,32 @@ def test_ablate_strong_component(rt, small_real):
 
 
 def test_ablate_single_run(rt, small_real):
-    """A hand label on one run, with sampled direct caps: ablation uses that one run and the direct pass's baseline."""
+    """A hand label on one run, with sampled direct caps: ablation uses that one run; its other generated tokens are
+    the non-members, so F_clean is the members' mean minus theirs and each effect nets out their shift."""
     store, eid = small_real
     t = store.tokens(eid)
     n_prompt = int(t.is_prompt[t.run == 2].sum())
     store.save_labels(eid, [{"name": "one", "spans": [[2, n_prompt + 2, n_prompt + 9]]}])
     ds = Dataset.open(store, eid)
     finding, members = resolve(ds, store, eid, "label", 5, name="one")
-    r = _direct_saved(rt, ds, store, eid, finding, members, cap=1, baseline_cap=3)
+    _direct_saved(rt, ds, store, eid, finding, members, cap=1, baseline_cap=3)
     a = ablate(rt, ds, store, eid, finding, members, top=3)
     assert a["ablation_runs"] == 1 and a["ablation_members_used"] == len(members)
     rm, mem, base = _ablation_rows(ds, members, a)
     _, rb, _, base_direct, _ = sample_rows(ds, members, 1, 3)
     np.testing.assert_array_equal(base, base_direct)
-    assert sum(c["ablation"] is not None for c in a["components"]) == 3
-    assert a["F_clean"] == pytest.approx(r["F"], rel=3e-2)
+    tested = [c["ablation"] for c in a["components"] if c["ablation"] is not None]
+    assert len(tested) == 3
+    for ab in tested:
+        assert ab["baseline_shift"] is not None
+        assert ab["effect"] == pytest.approx(ab["member_shift"] - ab["baseline_shift"], abs=1e-9)
+    t = ds.tokens
+    non = np.flatnonzero((t.run == 2) & ds.generated() & ~np.isin(np.arange(len(t)), mem))
+    assert a["ablation_nonmembers_used"] == len(non) > 0
+    h = ds.layer(5)
+    u, _ = finding_size(ds, store, members, 5)
+    F_mn = h[mem].mean(0, dtype=np.float64) @ u - h[non].mean(0, dtype=np.float64) @ u
+    assert a["F_clean"] == pytest.approx(F_mn, rel=3e-2)
 
 
 def test_ablate_shared_early_layers(rt, small_real, monkeypatch):

@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 
 from latent_views.dataset import Dataset
-from latent_views.sources import (Finding, FindingError, disagree, finding_size, load, resolve, run_ids,
-                                  sample_rows, save, select_runs, spans_hash)
+from latent_views.sources import (DISAGREE_FLOOR, Finding, FindingError, ablation_effects, disagree, finding_size,
+                                  load, resolve, run_ids, sample_rows, sample_warning, save, select_runs, spans_hash)
 
 
 def test_resolve_set_and_label(synthetic_store):
@@ -208,9 +208,41 @@ def test_sample_rows_baseline_is_representative(make_experiment, tmp_path):
 
 
 def test_disagree_flag():
-    """Direct and ablation fractions disagree when they differ by more than half of the larger one."""
+    """Direct and ablation fractions disagree when they differ by more than half of the larger one, and the larger
+    one is at least DISAGREE_FLOOR of F (tiny components are not flagged for noise)."""
+    assert DISAGREE_FLOOR == 0.03
     assert disagree(0.4, 0.1) and disagree(0.1, 0.4) and disagree(0.3, -0.3)
     assert not disagree(0.4, 0.3) and not disagree(-0.4, -0.3) and not disagree(0.0, 0.0)
+    assert not disagree(0.02, 0.0) and not disagree(0.0, -0.029) and not disagree(0.01, -0.01)  # below the floor
+    assert disagree(0.03, 0.0) and disagree(-0.001, 0.05) and disagree(0.03, -0.03)  # at or above it
+
+
+def test_sample_warning():
+    """When sampled, a sentence if F / F_all is outside [0.5, 2] (or of opposite sign); None otherwise."""
+    assert sample_warning(0.4, 1.0, sampled=False) is None and sample_warning(-1.0, 1.0, sampled=False) is None
+    for F in (0.5, 1.0, 2.0, 1.3):
+        assert sample_warning(F, 1.0, sampled=True) is None
+    for F in (0.49, 2.01, -1.0, 0.0):
+        w = sample_warning(F, 1.0, sampled=True)
+        assert w.startswith("The sampled runs give a finding size far from the whole finding's (F = ")
+        assert w.endswith("read the shares with care.") and "whole: 1)" in w
+    assert sample_warning(-1.0, -1.5, sampled=True) is None  # same sign, ratio 2/3
+    assert "F = 4.5, whole: 1.5" in sample_warning(4.5, 1.5, sampled=True)
+
+
+def test_ablation_effects():
+    """effect = (clean_M - abl_M) - (clean_N - abl_N): a shift of every token by the same amount is no effect; a shift
+    of the members only is all effect; without non-members the effect is the member shift and baseline_shift None."""
+    e = ablation_effects(5.0, 1.0, np.array([4.0, 5.0, 2.0, 7.0]), np.array([0.0, 1.0, 1.0, 1.5]))
+    np.testing.assert_allclose(e["member_shift"], [1.0, 0.0, 3.0, -2.0])
+    np.testing.assert_allclose(e["baseline_shift"], [1.0, 0.0, 0.0, -0.5])
+    np.testing.assert_allclose(e["effect"], [0.0, 0.0, 3.0, -1.5])  # the first: every token shifts by 1
+    shift = np.array([0.7, -2.0, 30.0])  # every token shifts alike, whatever the amount
+    np.testing.assert_allclose(ablation_effects(3.0, -1.0, 3.0 - shift, -1.0 - shift)["effect"], 0, atol=1e-12)
+    e = ablation_effects(5.0, None, np.array([4.0, 6.0]), None)
+    assert e["baseline_shift"] is None
+    np.testing.assert_allclose(e["effect"], [1.0, -1.0])
+    np.testing.assert_allclose(e["member_shift"], [1.0, -1.0])
 
 
 def _fake_direct(store, eid, finding, F, **extra):
@@ -286,6 +318,67 @@ def test_ablate_records_tested_count(synthetic_store, monkeypatch):
     monkeypatch.setattr(sources, "forward", fake_forward)
     a = sources.ablate(rt, ds, store, eid, f, m, top=20)
     assert a["ablation_top"] == 1 and a["F_clean"] == pytest.approx(F, rel=1e-3)
+    # set A: every generated token of its runs is a member, so no non-members: the member-only fallback
+    ab = next(c for c in a["components"] if c["key"] == "L0.MLP")["ablation"]
+    assert ab["baseline_shift"] is None and a["ablation_nonmembers_used"] == 0
+    assert ab["effect"] == ab["member_shift"] == pytest.approx(0, abs=1e-4)
+
+
+def _replay(monkeypatch, sources, ds, m, shift):
+    """A fake forward replaying the stored states of each tested run (in _ablation_rows order); the ablated rows add
+    shift(rows of the run) * u at layer 3. Returns the runtime stub."""
+    import torch
+    rt = SimpleNamespace(dev="cpu", lock=threading.RLock(), layers=[_Layer() for _ in range(3)])
+    h = torch.tensor(ds.layer(3), dtype=torch.float64)
+    t = ds.tokens
+    runs = list(sources._ablation_rows(ds, m, {"cap": 200, "baseline_cap": 100})[0])
+
+    def fake_forward(rt_, ids, rows, positions=None):
+        r = np.flatnonzero(t.run == runs.pop(0))
+        r = r[np.argsort(t.pos[r], kind="stable")]
+        x = h[r][None].repeat(len(rows), 1, 1)
+        x[1:] += torch.from_numpy(shift(r))[:, None] * torch.from_numpy(fake_forward.u)[None]
+        rt_.layers[2].hook(None, None, (x.float(),))
+    monkeypatch.setattr(sources, "forward", fake_forward)
+    return rt, fake_forward
+
+
+def test_ablate_nets_out_a_shift_of_every_token(synthetic_store, monkeypatch):
+    """A label (members and non-members share runs): an ablation that moves every token of the tested runs by the
+    same amount along u has no effect; one that moves only the members by d has effect d. F_clean is the members'
+    mean minus the non-members' over the tested runs."""
+    from latent_views import sources
+    store, eid, _ = synthetic_store
+    store.save_labels(eid, [{"name": "lab", "spans": [[0, 3, 5], [1, 3, 6], [2, 4, 7]]}])
+    ds = Dataset.open(store, eid)
+    f, m = resolve(ds, store, eid, "label", 3, name="lab")
+    u, F = finding_size(ds, store, m, 3)
+    _fake_direct(store, eid, f, F, cap=200, baseline_cap=100)
+    rm, mem, _ = sources._ablation_rows(ds, m, {"cap": 200, "baseline_cap": 100})
+    t = ds.tokens
+    non = np.flatnonzero(np.isin(t.run, rm) & ds.generated() & ~np.isin(np.arange(len(t)), mem))
+    assert len(non) > 0
+    h = ds.layer(3)
+    F_mn = h[mem].mean(0, dtype=np.float64) @ u - h[non].mean(0, dtype=np.float64) @ u
+    assert F_mn > 0
+
+    rt, ff = _replay(monkeypatch, sources, ds, m, lambda r: np.full(len(r), -0.8))
+    ff.u = u
+    a = sources.ablate(rt, ds, store, eid, f, m)
+    ab = next(c for c in a["components"] if c["key"] == "L0.MLP")["ablation"]
+    assert set(ab) == {"effect", "frac", "disagree", "member_shift", "baseline_shift"}
+    assert ab["member_shift"] == pytest.approx(0.8, abs=1e-4) and ab["baseline_shift"] == pytest.approx(0.8, abs=1e-4)
+    assert ab["effect"] == pytest.approx(0, abs=1e-4) and ab["frac"] == pytest.approx(0, abs=1e-4)
+    assert ab["disagree"]  # direct 0.9 of F, ablation 0
+    assert a["F_clean"] == pytest.approx(F_mn, rel=1e-4) and a["ablation_nonmembers_used"] == len(non)
+
+    is_mem = np.isin(np.arange(len(t)), mem)
+    rt, ff = _replay(monkeypatch, sources, ds, m, lambda r: np.where(is_mem[r], -0.5 * F_mn, 0.0))
+    ff.u = u
+    a = sources.ablate(rt, ds, store, eid, f, m)
+    ab = next(c for c in a["components"] if c["key"] == "L0.MLP")["ablation"]
+    assert ab["baseline_shift"] == pytest.approx(0, abs=1e-4)
+    assert ab["effect"] == pytest.approx(0.5 * F_mn, rel=1e-3) and ab["frac"] == pytest.approx(0.5, rel=1e-3)
 
 
 def test_names_that_slug_alike_get_distinct_keys():

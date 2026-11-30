@@ -20,7 +20,8 @@ from latent_views.dataset import Dataset
 from latent_views.store import Store, _slug
 
 __all__ = ["Finding", "FindingError", "resolve", "spans_hash", "members_hash", "finding_size", "select_runs", "run_ids",
-           "save", "load", "sample_rows", "direct", "means_path", "component_means", "disagree", "ablate"]
+           "save", "load", "sample_rows", "sample_warning", "direct", "means_path", "component_means", "disagree",
+           "DISAGREE_FLOOR", "ablation_effects", "ablate"]
 
 
 class FindingError(Exception):
@@ -227,11 +228,24 @@ def _project(rt, cap, nodes: list[Node], V: dict[int, torch.Tensor], u_t: torch.
     return torch.cat(cols, 1)
 
 
+def sample_warning(F: float, F_all: float, sampled: bool) -> str | None:
+    """A sentence when the sampled runs give a finding size far from the whole finding's (F / F_all outside [0.5, 2],
+    which includes the opposite sign); None when not sampled or close enough."""
+    if not sampled:
+        return None
+    ratio = F / F_all if F_all else float("nan")
+    if 0.5 <= ratio <= 2:
+        return None
+    return (f"The sampled runs give a finding size far from the whole finding's (F = {F:.3g}, whole: {F_all:.3g}); "
+            f"read the shares with care.")
+
+
 def direct(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: np.ndarray, cap: int = 200,
            baseline_cap: int = 100, progress: Callable[[int, int], None] = lambda done, total: None) -> dict:
     """Each component's share of F: its mean write along u over the member rows minus over the baseline rows
     (sample_rows). The shares sum to F computed from the stored states over the same two row sets, which is the F
-    reported (the whole finding's is F_all; they are equal when not sampled). Also writes each counted node's mean
+    reported (the whole finding's is F_all; they are equal when not sampled; "warning" is sample_warning's sentence
+    when a sample gives an F far from F_all, else None). Also writes each counted node's mean
     activation over the baseline rows to means_path (the ablation baseline)."""
     L = finding.layer
     u, F_all = finding_size(ds, store, members, L)
@@ -291,17 +305,34 @@ def direct(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
     return {"finding": finding.to_dict(), "layer": L, "F": F, "F_all": F_all, "cap": cap, "baseline_cap": baseline_cap,
             "runs_used": len(runs),
             "runs_total": len(np.unique(t.run[ds.generated()])), "runs_members": len(rm), "runs_baseline": len(rb),
-            "sampled": sampled, "members_used": n_mem,
+            "sampled": sampled, "warning": sample_warning(F, F_all, sampled), "members_used": n_mem,
             "generated_used": n_gen, "sum_shares": total, "rounding": abs(total - F) / abs(F),
             "components": comps, "by_layer": by_layer}
 
 
 ABLATION_MAX_TOP = 60
+DISAGREE_FLOOR = 0.03  # fractions of F: below this, both numbers are too small to call a disagreement
 
 
 def disagree(d: float, a: float) -> bool:
-    """Direct share and ablation effect (both fractions of F) differ by more than half of the larger one."""
-    return abs(d - a) > 0.5 * max(abs(d), abs(a))
+    """Direct share and ablation effect (both fractions of F) differ by more than half of the larger one, and the
+    larger one is at least DISAGREE_FLOOR."""
+    big = max(abs(d), abs(a))
+    return big >= DISAGREE_FLOOR and abs(d - a) > 0.5 * big
+
+
+def ablation_effects(clean_M: float, clean_N: float | None, abl_M, abl_N) -> dict:
+    """Per ablated component (abl_M, abl_N: arrays over components, the mean h_L . u over the member rows and over the
+    non-member generated rows of the tested runs; clean_M, clean_N: the same without ablation): member_shift =
+    clean_M - abl_M, baseline_shift = clean_N - abl_N, and effect = member_shift - baseline_shift, so a component
+    that moves every token alike removes nothing of the finding. Without non-member rows (clean_N None),
+    baseline_shift is None and effect = member_shift. Returns {"effect", "member_shift", "baseline_shift"} (float64
+    arrays, or None)."""
+    member_shift = clean_M - np.asarray(abl_M, np.float64)
+    if clean_N is None:
+        return {"effect": member_shift, "member_shift": member_shift, "baseline_shift": None}
+    baseline_shift = clean_N - np.asarray(abl_N, np.float64)
+    return {"effect": member_shift - baseline_shift, "member_shift": member_shift, "baseline_shift": baseline_shift}
 
 
 def _ablation_rows(ds: Dataset, members: np.ndarray, result: dict, max_runs: int = 32, seed: int = 0
@@ -322,14 +353,19 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
     (component_means), on up to `max_runs` of the direct pass's member runs (seeded), one batch per run with one row
     per tested node plus a clean row. The residual at L is read with a hook on decoder layer L-1.
 
-    effect_c = mean_members(h_L . u)_clean - mean_members(h_L . u)_ablated, over the members in those runs (weighted
-    by member tokens): how much of the finding disappears. Only the member side is replayed; the baseline (the
-    average token) is the direct pass's, from the stored states over its baseline rows, and is not re-ablated, so it
-    cancels in the effect. F_clean = mean_members(h_L . u)_clean - that baseline, the finding's size on the tested
-    rows (equal to the stored states' value to bf16 noise; to F when every member run is tested). An ablation's frac
-    is effect / F_clean, compared with the direct frac for the disagree flag. A clean replay that gives the finding
-    no size or the opposite sign to the direct pass's F raises FindingError. Saves and returns the updated result
-    (ablation_top: the number of nodes tested)."""
+    Per batch row, two means of h_L . u over those runs (weighted by tokens): M over the member rows and N over the
+    other generated rows (the non-members). An ablation that shifts every token moves N as much as M, which is not a
+    loss of the finding, so
+        effect_c = [M_clean - M_ablated] - [N_clean - N_ablated]   (member_shift - baseline_shift)
+    (ablation_effects). N pools the tested runs, so a run that is all members uses the others' non-members. When no
+    tested run has a non-member (a set: every generated token of its runs is a member), effect_c is the member shift
+    alone and baseline_shift is null. F_clean = M_clean - N_clean, the finding's size on the tested runs (without
+    non-members, M_clean minus the direct pass's baseline from the stored states over its baseline rows; that equals
+    F when every member run is tested). An ablation's frac is effect / F_clean, compared with the direct frac for the
+    disagree flag. A clean replay that gives the finding no size or the opposite sign to the direct pass's F raises
+    FindingError. Each tested component gets {"effect", "frac", "disagree", "member_shift", "baseline_shift"}. Saves
+    and returns the updated result (ablation_top: the number of nodes tested; ablation_nonmembers_used: the
+    non-member rows counted, 0 for the member-only fallback)."""
     if not 1 <= top <= ABLATION_MAX_TOP:
         raise ValueError(f"top must be 1 to {ABLATION_MAX_TOP}, not {top}")
     result = load(store, eid, finding.key())
@@ -347,9 +383,12 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
     t = ds.tokens
     in_mem = np.zeros(len(t), bool)
     in_mem[mem] = True
+    in_non = np.isin(t.run, rm) & ds.generated() & ~in_mem  # the tested runs' other generated rows
+    n_non = int(in_non.sum())
     u_t = torch.tensor(u, dtype=torch.float32, device=rt.dev)
     rows = [{}] + [{n: (torch.from_numpy(means[n.key()]).to(rt.dev), 0.0)} for n in tested_nodes]
-    sums = torch.zeros(len(rows), dtype=torch.float64, device=rt.dev)
+    sums_M = torch.zeros(len(rows), dtype=torch.float64, device=rt.dev)
+    sums_N = torch.zeros(len(rows), dtype=torch.float64, device=rt.dev)
     got = {}
 
     def grab(mod, args, out):
@@ -369,12 +408,16 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
             if x.shape[:2] != (len(rows), len(ids)):
                 raise RuntimeError(f"residual at layer {L} has shape {tuple(x.shape)}, expected "
                                    f"({len(rows)}, {len(ids)}, d)")
+            p = (x.float() @ u_t).double()  # [rows, T]
             mm = torch.from_numpy(in_mem[r_rows]).to(rt.dev)
-            sums += (x[:, mm].float() @ u_t).double().sum(1)
-            del x
+            nn = torch.from_numpy(in_non[r_rows]).to(rt.dev)
+            sums_M += p[:, mm].sum(1)
+            sums_N += p[:, nn].sum(1)
+            del x, p
             progress(i + 1, len(rm))
-    proj = (sums / len(mem)).cpu().numpy()  # members' mean h_L . u per row: clean, then each ablated node
-    F_clean = float(proj[0] - base_proj)
+    proj_M = (sums_M / len(mem)).cpu().numpy()  # mean h_L . u per row: clean, then each ablated node
+    proj_N = (sums_N / n_non).cpu().numpy() if n_non else None
+    F_clean = float(proj_M[0] - (proj_N[0] if n_non else base_proj))
     F = result["F"]
     if abs(F_clean) <= 1e-3 * abs(F):
         raise FindingError(f"Replaying the tested runs gives the finding no size at layer {L} (direct contribution "
@@ -383,14 +426,17 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
         raise FindingError(f"Replaying the tested runs gives the finding the opposite sign at layer {L} "
                            f"({F_clean:.4g}; direct contribution measured {F:.4g}), so ablation effects cannot be "
                            f"compared with direct shares.")
+    e = ablation_effects(proj_M[0], proj_N[0] if n_non else None, proj_M[1:], proj_N[1:] if n_non else None)
     for c in comps:
         c["ablation"] = None
-    for c, p in zip(tested, proj[1:]):
-        effect = float(proj[0] - p)
+    for j, c in enumerate(tested):
+        effect = float(e["effect"][j])
         frac = effect / F_clean
-        c["ablation"] = {"effect": effect, "frac": frac, "disagree": disagree(c["frac"], frac)}
+        c["ablation"] = {"effect": effect, "frac": frac, "disagree": disagree(c["frac"], frac),
+                         "member_shift": float(e["member_shift"][j]),
+                         "baseline_shift": None if e["baseline_shift"] is None else float(e["baseline_shift"][j])}
     result.pop("finding", None)
     result.update(F_clean=F_clean, ablation_top=len(tested), ablation_runs=len(rm), ablation_members_used=len(mem),
-                  ablation_skipped=[EMBEDDING])
+                  ablation_nonmembers_used=n_non, ablation_skipped=[EMBEDDING])
     save(store, eid, finding, result)
     return {"finding": finding.to_dict(), **result}
