@@ -149,6 +149,32 @@ def test_describe_lifts_overrepresented_token(make_experiment, tmp_path):
     json.dumps(d)
 
 
+def test_describe_ranks_by_smoothed_lift(make_experiment, tmp_path):
+    """Tokens seen only in the cluster all have the largest raw lift; the smoothed lift ranks the more frequent one
+    first, and a token that is far more frequent in the cluster but also seen once outside beats a rare one."""
+    store, eid, ds = _ds(make_experiment, tmp_path)
+    t = ds.tokens
+    gen = np.flatnonzero(ds.generated())
+    members = gen[t.run[gen] < 4]  # 4 runs x 6 generated tokens
+    outside = gen[t.run[gen] >= 4]
+
+    def plant(rows, tid, text):
+        t.token_id[rows] = tid
+        for r in rows:
+            t.text[r] = text
+    plant(members[:3], 901, "RARE")  # 3 in the cluster, nowhere else: raw lift at the maximum
+    plant(members[3:13], 902, "OFTEN")  # 10 in the cluster, 1 outside
+    plant(outside[:1], 902, "OFTEN")
+    X = np.zeros((len(t), 3), np.float32)
+    d = describe(members, ds, X, X[members].mean(0))
+    top = {text: (lift, n) for text, lift, n in d["top_tokens"]}
+    n_gen, n_mem = len(gen), len(members)
+    assert abs(top["RARE"][0] - n_gen / n_mem) < 1e-6 and top["RARE"][1] == 3  # raw lift and count are shown
+    assert abs(top["OFTEN"][0] - (10 / n_mem) / (11 / n_gen)) < 1e-6 and top["OFTEN"][1] == 10
+    assert top["RARE"][0] > top["OFTEN"][0]  # raw lift would put RARE first
+    assert [x[0] for x in d["top_tokens"][:2]] == ["OFTEN", "RARE"]
+
+
 def test_describe_context_window(make_experiment, tmp_path):
     store, eid, ds = _ds(make_experiment, tmp_path, n_gen=40)
     t = ds.tokens

@@ -233,8 +233,11 @@ def describe(members: np.ndarray, ds: Dataset, X: np.ndarray, center: np.ndarray
              ctx: int = 12) -> dict:
     """{"top_tokens": [[text, lift, count]], "passages": [...]} for a cluster of token rows.
 
-    top_tokens: the 15 tokens with the highest lift (frequency among the members / frequency among all generated
-    rows), among tokens occurring at least 3 times in the cluster; ties go to the more frequent. passages: the
+    top_tokens: 15 tokens occurring at least 3 times in the cluster, with their lift (frequency among the members /
+    frequency among all generated rows) and count. They are ranked by a smoothed lift, which counts one more
+    occurrence of every seen token outside the cluster: (n_in / n_members) / ((n_all + 1) / (n_rows + n_distinct)).
+    Raw lift saturates (every token seen only in the cluster has the largest possible lift, whether it occurs 3 times
+    or 300); the smoothed one ranks those by how often they occur. Ties go to the more frequent. passages: the
     k_passages members nearest `center` in X (X is indexed by token row; only the members' rows are read), each
     {"run", "pos", "at", "tokens", "hit"}: the tokens of its run from ctx before to ctx after it (prompt tokens
     included), "at" the member's index in that list and "hit" whether each token is in the cluster."""
@@ -250,8 +253,10 @@ def describe(members: np.ndarray, ds: Dataset, X: np.ndarray, center: np.ndarray
     n_in = np.bincount(tid[members], minlength=V)
     n_all = np.bincount(tid[base], minlength=V)
     cand = np.flatnonzero(n_in >= 3)
-    lift = (n_in[cand] / len(members)) / (n_all[cand] / int(base.sum()))
-    order = np.lexsort((cand, -n_in[cand], -lift))[:15]
+    n_rows, n_distinct = int(base.sum()), int((n_all > 0).sum())
+    lift = (n_in[cand] / len(members)) / (n_all[cand] / n_rows)
+    smoothed = (n_in[cand] / len(members)) / ((n_all[cand] + 1) / (n_rows + n_distinct))
+    order = np.lexsort((cand, -n_in[cand], -smoothed))[:15]
     first = dict(zip(*np.unique(tid[members], return_index=True)))
     top = [[t.text[members[first[cand[i]]]], float(lift[i]), int(n_in[cand[i]])] for i in order]
 
