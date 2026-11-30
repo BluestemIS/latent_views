@@ -101,3 +101,23 @@ def test_compare_single_experiment(discovery_store):
     doc = compare(store, (ds, eid), None, 3, "token", 8)
     n = len(doc["findings"])
     assert len(doc["cos"]) == n and all(doc["overlap"][i][i] == 1.0 for i in range(n))
+
+
+def test_findings_three_sets_all_taken(tmp_path, make_experiment):
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    P = [f"question {i}" for i in range(4)]
+    eid, _ = make_experiment(store, sets={"A": P, "B": P, "C": P})
+    info, _, _, _ = findings(Dataset.open(store, eid), store, eid, 3, "token", 8)
+    assert [f["name"] for f in info if f["kind"] == "set"] == ["A", "B", "C"]
+
+
+def test_compare_one_set(tmp_path, make_experiment):
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    eid, _ = make_experiment(store, sets={"A": [f"question {i}" for i in range(4)]})
+    # the only set is every generated row, so it has no direction and is skipped; one label remains
+    store.save_labels(eid, [{"name": "lab", "spans": [[0, 3, 6], [1, 3, 6]]}])
+    doc = compare(store, (Dataset.open(store, eid), eid), None, 3, "token", 8)
+    assert [f["kind"] for f in doc["findings"]] == ["label"] and doc["pairs"] == [] and doc["order"] == [0]
+    assert any(n.startswith("set 'A' skipped:") for n in doc["notes"])

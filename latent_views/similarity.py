@@ -82,7 +82,7 @@ def surprising(C, overlap, reliable, top: int = TOP_PAIRS):
 
 
 def findings(ds, store, eid: str, layer: int, variant: str, k: int):
-    """The findings of one experiment at one layer: its first set, its hand labels and its stable discovery clusters.
+    """The findings of one experiment at one layer: its first set when it has exactly two (otherwise every set), its hand labels and its stable discovery clusters.
     Returns (info dicts, member arrays, U [n, d] unit directions, notes)."""
     import json
 
@@ -92,8 +92,8 @@ def findings(ds, store, eid: str, layer: int, variant: str, k: int):
     name = ds.spec.name
     notes: list[str] = []
     wanted = []  # (kind, name, kwargs, tag)
-    if ds.sets:
-        wanted.append(("set", ds.sets[0].name, {}, None))
+    for s in (ds.sets[:1] if len(ds.sets) == 2 else ds.sets):
+        wanted.append(("set", s.name, {}, None))
     for lab in ds.labels:
         wanted.append(("label", lab.get("name"), {}, None))
     path = store.cache_dir(eid) / f"discovery-{variant}-k{k}.json"
