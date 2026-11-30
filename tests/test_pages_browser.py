@@ -1147,6 +1147,9 @@ def test_similarity_tab(browser, app_with_discovery, make_experiment):
         tab_active(pg, "similarity")
         pg.wait_for_selector("#sim-pairs li")
         pg.wait_for_function("window.__lv.simGeom")
+        n0 = pg.evaluate("window.__lv.simDrawn")
+        pg.emulate_media(color_scheme="light" if pg.evaluate("matchMedia('(prefers-color-scheme: dark)').matches") else "dark")
+        pg.wait_for_function("n => window.__lv.simDrawn > n", arg=n0)  # the theme changed: the grid is redrawn
         assert pg.is_visible("#sim-grid") and pg.locator("#sim-pairs li").count() >= 1
         assert note in pg.inner_text("#sim-note")
         assert "↔" in pg.inner_text("#sim-pairs li")
@@ -1181,3 +1184,27 @@ def test_similarity_tab(browser, app_with_discovery, make_experiment):
         pg.wait_for_function("document.getElementById('sim-status').textContent === 'Pick a layer above 0.'")
         assert pg.is_hidden("#sim-grid")
     check(browser, app, act, allow=("status of 409",))
+
+
+def test_similarity_tab_closes_for_experiment_not_done(browser, app_with_interrupted):
+    app, store, make = app_with_interrupted
+
+    def act(pg, url, w):
+        if not any(e["status"] == "interrupted" for e in store.list()):
+            make(store, name="cut short", status="running", seed=3)
+            store.mark_interrupted()
+        bad, = [e["id"] for e in store.list() if e["status"] == "interrupted"]
+        good = next(e["id"] for e in store.list() if e["status"] == "done")
+        pg.goto(url)
+        pg.select_option("#experiment", good)
+        view_shown(pg)
+        pg.fill("#layer", "3")
+        pg.dispatch_event("#layer", "input")
+        pg.click("#tab-similarity")
+        tab_active(pg, "similarity")
+        pg.wait_for_function("window.__lv.simRows.length > 0")
+        pg.select_option("#experiment", bad)
+        pg.wait_for_function("window.__lv.tab === 'map'")
+        assert pg.is_hidden("#tab-similarity") and pg.is_hidden("#pane-similarity")
+        pg.wait_for_timeout(300)
+    check(browser, app, act)

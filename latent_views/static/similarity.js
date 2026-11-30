@@ -84,7 +84,7 @@ export function createSimilarity(ctx) {
     const done = S.detail?.meta?.status === 'done';
     $('#tab-similarity').hidden = !done;
     ++seq;
-    Object.assign(R, { status: 'idle', msg: '', data: null, eid: null, other: '', sel: null, geom: null });
+    Object.assign(R, { status: 'idle', msg: '', data: null, eid: null, other: '', sel: null, geom: null, key: null });
     S.simRows = [];
     if (done) loadCandidates();
     else renderPicker([]);
@@ -121,7 +121,8 @@ export function createSimilarity(ctx) {
       return;
     }
     if (my !== seq || eid !== S.eid) return;
-    if (!R.data || R.data.layer !== d.layer || R.data.findings.length !== d.findings.length) R.sel = null;
+    if (R.key !== `${eid}|${q}`) R.sel = null; // another layer, variant, k or experiment: the pair no longer applies
+    R.key = `${eid}|${q}`;
     Object.assign(R, { status: 'ok', msg: '', data: d, eid });
     render();
   }
@@ -182,6 +183,7 @@ export function createSimilarity(ctx) {
         c2.strokeRect(x0 + q * cell + 1, y0 + r * cell + 1, cell - 3, cell - 3);
       }
     }
+    S.simDrawn = (S.simDrawn || 0) + 1; // test hook: grid draws
     R.geom = { x0, y0, cell, n };
     S.simGeom = { x0, y0, cell, n }; // test hook: the cells' box in canvas CSS pixels
   }
@@ -204,6 +206,10 @@ export function createSimilarity(ctx) {
     if (c && c.a !== c.b) select(c.a, c.b);
   });
   new ResizeObserver(() => { if (S.tab === 'similarity') drawGrid(); }).observe($('#sim-wrap'));
+  // colors are baked into the canvas: redraw when the theme changes
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (S.tab === 'similarity') drawGrid(); });
+  new MutationObserver(() => { if (S.tab === 'similarity') drawGrid(); })
+    .observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
   function select(a, b) {
     R.sel = { a, b };

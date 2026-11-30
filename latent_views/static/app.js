@@ -215,8 +215,8 @@ async function openExperiment(eid) {
   map.highlight([]);
   map.reset();
   sources.experimentOpened(); // first: it hides the Sources tab until it knows this experiment has results
+  similarity.experimentOpened(); // before tabs: it hides its tab for an experiment that is not done
   tabs.experimentOpened();
-  similarity.experimentOpened();
   if (detail.meta.status !== 'done') {
     const why = detail.meta.error ? ` (${detail.meta.error})` : '';
     map.setPoints({ coords: [], rows: [], regions: null }, [], null);
