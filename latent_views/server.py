@@ -25,11 +25,11 @@ from fastapi.staticfiles import StaticFiles
 from llm_common.runtime import DEFAULT_MODEL, MODELS
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from latent_views.analysis import direction, divergence, layer_view, load_view, save_view
+from latent_views.analysis import direction, divergence, label_scores, layer_view, load_view, save_view
 from latent_views.capture import d_model, n_points
 from latent_views.dataset import Dataset, DatasetError
-from latent_views.experiments import estimate_tokens, starters, validate
-from latent_views.jobs import JobBusy, Jobs
+from latent_views.experiments import estimate_tokens, format_prompt, starters, validate
+from latent_views.jobs import JobBusy, Jobs, Pooled
 from latent_views.store import RESERVE_BYTES, ExperimentSpec, Store, disk_estimate, free_bytes
 
 STATIC = Path(__file__).parent / "static"
@@ -124,7 +124,8 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     """The app. At creation, experiments left `running` by a previous process are marked `interrupted`.
 
     rt is a loaded llm_common Runtime. Endpoints that do not run the model use only: rt.name, rt.lock (an RLock),
-    rt.encode(text) -> list of token ids (only its length is used), len(rt.layers) and
+    rt.encode(text) -> list of token ids (only its length is used), rt.tok.apply_chat_template (through
+    experiments.format_prompt, for the size estimate), len(rt.layers) and
     rt.model.config.hidden_size (for n_points and d_model); a stub with those is enough for tests."""
     app = FastAPI(title="latent_views")
 
@@ -137,8 +138,9 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     datasets: dict[str, Dataset] = {}  # token tables only: never call .layer on these (it keeps a float32 copy)
     directions: dict[tuple[str, int], tuple[np.ndarray, float]] = {}
     discovery_cache: OrderedDict[tuple[str, str, int], tuple[int, dict, list[dict]]] = OrderedDict()
-    gens: dict[str, int] = {}  # bumped when an experiment's cached views go stale; a compute that started before
-    # a bump does not save its (stale) result. Entries are never removed (a reset would re-validate old computes).
+    gens: dict[str, int] = {}  # bumped when an experiment's labels change (its cached label scores go stale); a
+    # label-score compute that started before a bump does not save its (stale) result. Entries are never removed (a
+    # reset would re-validate old computes). Views and set scores do not depend on the labels and are kept.
     state = threading.RLock()  # guards the four dicts above, and makes check-and-save / invalidate one step each
 
     # ---- helpers ----------------------------------------------------------------------------------------------
@@ -220,7 +222,8 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             raise HTTPException(400, f"mode is token or run (got '{mode}').")
 
     def views(eid: str, mode: str, upto: int) -> list[dict]:
-        """The cached views of points 0..upto, computing the missing ones (signs aligned from point 0 up)."""
+        """The cached views of points 0..upto, computing the missing ones (signs aligned from point 0 up). Views do
+        not depend on the labels."""
         cache = store.cache_dir(eid)
         out = []
         try:
@@ -230,28 +233,67 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         except FileNotFoundError:
             pass
         with gpu():
-            gen = gen_of(eid)
             ds, prev, out = fresh(eid), None, []
             for k in range(upto + 1):
                 try:
                     v = load_view(cache, mode, k)
                 except FileNotFoundError:
                     v = layer_view(ds, k, mode, prev)
-                    save_if_current(eid, gen, lambda: save_view(cache, mode, k, v))
+                    save_view(cache, mode, k, v)
                 prev = v["components"]
                 out.append(v)
         return out
 
-    def scores(eid: str) -> dict:
+    def set_only(sc: dict, names: set[str]) -> dict:
+        """sc without hand-label entries (caches written before label scores were kept apart embed them)."""
+        return {k: v for k, v in sc.items() if k in names}
+
+    def set_names(eid: str) -> set[str]:
+        return {x.name for x in dataset(eid).sets}
+
+    def set_scores(eid: str) -> dict:
+        """{mode: [per layer {set name: score}]}: from cache/scores.json, else from the views (computing them)."""
         path = store.cache_dir(eid) / "scores.json"
         try:
-            return json.loads(path.read_text())
+            doc = json.loads(path.read_text())
         except FileNotFoundError:
-            pass
-        gen = gen_of(eid)
-        doc = {mode: [v["scores"] for v in views(eid, mode, P - 1)] for mode in ("token", "run")}
-        save_if_current(eid, gen, lambda: write_atomic(path, json.dumps(doc).encode()))
-        return doc
+            doc = {mode: [v["scores"] for v in views(eid, mode, P - 1)] for mode in ("token", "run")}
+            write_atomic(path, json.dumps(doc).encode())
+        names = set_names(eid)
+        return {mode: [set_only(sc, names) for sc in doc[mode]] for mode in ("token", "run")}
+
+    def label_path(eid: str, mode: str) -> Path:
+        return store.cache_dir(eid) / f"label-scores-{mode}.json"
+
+    def cached_label_scores(eid: str, mode: str) -> dict[str, dict]:
+        """{str(layer): {label key: score}} for the layers computed since the labels last changed."""
+        with state:
+            try:
+                return json.loads(label_path(eid, mode).read_text())
+            except FileNotFoundError:
+                return {}
+
+    def layer_label_scores(eid: str, mode: str, k: int) -> dict:
+        """The hand-label scores at point k: cached in cache/label-scores-{mode}.json, else computed for this layer
+        alone (with the GPU) and cached unless the labels changed meanwhile."""
+        if not store.labels(eid):
+            return {}
+        hit = cached_label_scores(eid, mode).get(str(k))
+        if hit is not None:
+            return hit
+        with gpu():
+            gen = gen_of(eid)  # before the labels are read: a change after this refuses the save below
+            hit = cached_label_scores(eid, mode).get(str(k))  # another request may have computed it meanwhile
+            if hit is not None:
+                return hit
+            sc = label_scores(fresh(eid), k, mode)
+
+            def save():
+                doc = cached_label_scores(eid, mode)
+                doc[str(k)] = sc
+                write_atomic(label_path(eid, mode), json.dumps(doc).encode())
+            save_if_current(eid, gen, save)
+        return sc
 
     def run_sets(ds: Dataset) -> np.ndarray:
         t = ds.tokens
@@ -268,6 +310,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             return None, _sentences(e.errors(), "experiment"), 0, 0, free
         count = lambda text: len(rt.encode(text))
         errs = validate(spec, count, MODELS)
+        formatted = lambda s, text: len(rt.encode(format_prompt(rt.tok, s, text)))  # with chat template and system
         if spec.model in MODELS and spec.model != rt.name:
             errs.append(f"This server runs {rt.name}, not {spec.model}; restart it with --model {spec.model} to "
                         f"use that model.")
@@ -284,7 +327,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
                 errs.append(f"Pooled experiment '{pid}' ran on {e['model']}, not {spec.model}.")
             elif (store.meta(pid)["n_points"], store.meta(pid)["d_model"]) != (P, D):
                 errs.append(f"Pooled experiment '{pid}' has different readout points or state size.")
-        tokens = estimate_tokens(spec, count)
+        tokens = estimate_tokens(spec, formatted)
         size = disk_estimate(tokens, P, D)
         if size > free - RESERVE_BYTES:
             errs.append(f"Not enough disk space: this run needs about {_gb(size)}, {_gb(free)} is free and "
@@ -379,7 +422,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         known(eid)
         try:
             jobs.delete(eid)
-        except JobBusy as e:
+        except (JobBusy, Pooled) as e:
             raise HTTPException(409, str(e))
         with state:  # pooled datasets may have read it; gens stay (see above)
             datasets.clear()
@@ -401,6 +444,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         except FileNotFoundError:
             v = views(eid, mode, layer)[-1]
         rows = v["rows"]
+        scores = {**set_only(v["scores"], {s.name for s in ds.sets}), **layer_label_scores(eid, mode, layer)}
         if mode == "token":
             sets, runs = ds.tokens.set[rows], ds.tokens.run[rows]
         else:
@@ -408,14 +452,20 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         # built here rather than by FastAPI's encoder, which walks every number again (slow at ~77k points);
         # "components" is left out (the page does not use it)
         doc = {"layer": layer, "mode": mode, "coords": float32_list(v["coords"]), "rows": rows.tolist(),
-               "var_ratio": jsonable(v["var_ratio"]), "scores": jsonable(v["scores"]),
+               "var_ratio": jsonable(v["var_ratio"]), "scores": jsonable(scores),
                "regions": jsonable(v["regions"]), "sets": sets.tolist(), "runs": runs.tolist()}
         return Response(json.dumps(doc, allow_nan=False), media_type="application/json")
 
     @app.get("/api/experiments/{eid}/scores")
     def get_scores(eid: str):
+        """Set scores at every layer, plus the hand-label scores of the layers computed since the labels last
+        changed (a view computes its layer's; this never computes label scores, so it never holds the GPU long)."""
         dataset(eid)
-        return jsonable(scores(eid))
+        doc = set_scores(eid)
+        for mode in ("token", "run"):
+            labs = cached_label_scores(eid, mode) if store.labels(eid) else {}
+            doc[mode] = [{**sc, **labs.get(str(k), {})} for k, sc in enumerate(doc[mode])]
+        return jsonable(doc)
 
     @app.get("/api/experiments/{eid}/runs/{run}")
     def run_tokens(eid: str, run: int, layer: int | None = None):
@@ -520,12 +570,11 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         if errs:
             raise HTTPException(400, errs)
         out = [{"name": lab.name, "color": lab.color, "spans": [list(s) for s in lab.spans]} for lab in labels]
-        with state:  # the cached scores and views embed label scores
+        with state:  # only the label scores depend on the labels: views and set scores stay
             store.save_labels(eid, out)
             gens[eid] = gens.get(eid, 0) + 1
-            cache = store.cache_dir(eid)
-            for p in [cache / "scores.json", *cache.glob("view-*.npz")]:
-                p.unlink(missing_ok=True)
+            for mode in ("token", "run"):
+                label_path(eid, mode).unlink(missing_ok=True)
             datasets.pop(eid, None)
         return out
 

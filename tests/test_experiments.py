@@ -39,9 +39,23 @@ def test_starter_details():
     assert s["atlas"].samples == 1 and s["atlas"].sets[0].items[0] in s["atlas"].sets[0].prompts[0]
 
 
-def test_estimate_tokens():
-    spec = ExperimentSpec("e", "atlas", "m", [SetSpec("g", "#000", ["a b", "c"])], samples=2, max_new_tokens=10)
-    assert estimate_tokens(spec, lambda p: len(p.split())) == 2 * (2 + 10) + 2 * (1 + 10)
+class WordTemplate:
+    """A tokenizer stand-in whose chat template wraps each message in two marker words (one token per word)."""
+
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt, enable_thinking):
+        return " ".join(f"<{m['role']}> {m['content']} </{m['role']}>" for m in messages) + " <assistant>"
+
+
+def test_estimate_tokens_counts_the_formatted_prompt():
+    tok = WordTemplate()
+    count = lambda s, p: len(format_prompt(tok, s, p).split())
+    raw = ExperimentSpec("e", "discovery", "m", [SetSpec("g", "#000", ["a b", "c"], kind="raw")], samples=2,
+                         max_new_tokens=10)
+    assert estimate_tokens(raw, count) == 2 * (2 + 10) + 2 * (1 + 10)  # raw: the text alone
+    chat = ExperimentSpec("e", "behavior", "m", [SetSpec("A", "#000", ["a b"], system="be a pirate"),
+                                                 SetSpec("B", "#000", ["a b"])], samples=1, max_new_tokens=10)
+    # A: <system> be a pirate </system> <user> a b </user> <assistant> = 10; B: <user> a b </user> <assistant> = 5
+    assert estimate_tokens(chat, count) == (10 + 10) + (5 + 10)
 
 
 @pytest.mark.parametrize("mutate, phrase", [

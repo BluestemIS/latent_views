@@ -3,7 +3,8 @@ import json
 import numpy as np
 import pytest
 
-from latent_views.analysis import (align_signs, analyse, direction, divergence, layer_scores, layer_view, load_view,
+from latent_views.analysis import (align_signs, analyse, direction, divergence, label_scores, layer_scores, layer_view,
+                                   load_view,
                                    normalize, pca, regions, run_means, separability)
 from latent_views.dataset import Dataset, DatasetError
 
@@ -116,6 +117,22 @@ def test_label_scores_separate(synthetic_store):
     store.save_labels(eid, [{"name": "pirate", "color": "#000", "spans": [[r, 3, 8] for r in range(8)]}])
     s = layer_scores(Dataset.open(store, eid), 3, "token")["pirate"]
     assert s["acc"] > 0.95 and s["control"] < 0.75
+
+
+def test_view_scores_leave_labels_out(synthetic_store):
+    """The view (geometry and set scores) does not depend on the labels; label_scores gives their part alone."""
+    store, eid, _ = synthetic_store
+    plain = layer_view(Dataset.open(store, eid), 3, "token", None)
+    assert label_scores(Dataset.open(store, eid), 3, "token") == {}
+    store.save_labels(eid, [{"name": "pirate", "color": "#000", "spans": [[r, 3, 8] for r in range(8)]},
+                            {"name": "A", "color": "#000", "spans": [[0, 3, 4], [9, 3, 4]]}])
+    ds = Dataset.open(store, eid)
+    v = layer_view(ds, 3, "token", None)
+    assert set(v["scores"]) == {"A", "B"} and v["scores"] == plain["scores"]
+    assert np.array_equal(v["coords"], plain["coords"])
+    lab = label_scores(ds, 3, "token")
+    assert set(lab) == {"pirate", "label: A"} and lab["pirate"]["acc"] > 0.95
+    assert {**v["scores"], **lab} == layer_scores(ds, 3, "token")
 
 
 def test_group_of_row_by_prompt_text(make_experiment, tmp_path):
@@ -280,3 +297,9 @@ def test_analyse_writes_cache(synthetic_store):
         for k in range(1, 4):
             a, b = load_view(cache, mode, k - 1)["components"], load_view(cache, mode, k)["components"]
             assert ((a * b).sum(1) >= 0).all()
+
+
+def test_not_gpu_tests_run_on_cpu():
+    from latent_views import discovery
+    from latent_views import analysis
+    assert analysis.DEVICE == "cpu" and discovery.DEVICE == "cpu"

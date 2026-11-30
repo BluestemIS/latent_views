@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from latent_views.store import ExperimentSpec, SetSpec, Store, TokenRow, disk_estimate
 
@@ -74,6 +75,33 @@ def test_labels_roundtrip(tmp_path):
     labels = [{"name": "x", "color": "#fff", "spans": [[0, 1, 4], [2, 0, 0]]}]
     st.save_labels(eid, labels)
     assert st.labels(eid) == labels
+
+
+def test_save_labels_is_atomic(tmp_path, monkeypatch):
+    """A save that dies before the rename leaves the previous labels whole (written to a temporary, then renamed)."""
+    import latent_views.store as store_mod
+    st = Store(tmp_path)
+    eid = st.create(_spec(), 1, 2)
+    old = [{"name": "x", "color": "#fff", "spans": [[0, 1, 4]]}]
+    st.save_labels(eid, old)
+
+    def crash(src, dst):
+        raise OSError("disk pulled")
+    monkeypatch.setattr(store_mod.os, "replace", crash)
+    with pytest.raises(OSError):
+        st.save_labels(eid, [{"name": "y", "color": "#000", "spans": [[0, 0, 0]] * 1000}])
+    assert st.labels(eid) == old
+    monkeypatch.undo()
+    st.save_labels(eid, [])
+    assert st.labels(eid) == [] and not list((tmp_path / eid).glob("*.tmp"))
+
+
+def test_pooled_by(tmp_path):
+    st = Store(tmp_path)
+    base = st.create(_spec("base"), 1, 2)
+    user = st.create(ExperimentSpec("user", "discovery", "m", [SetSpec("t", "#000", ["x"])], pool=[base]), 1, 2)
+    st.create(_spec("unrelated"), 1, 2)
+    assert st.pooled_by(base) == [(user, "user")] and st.pooled_by(user) == []
 
 
 def test_cache_dir(tmp_path):

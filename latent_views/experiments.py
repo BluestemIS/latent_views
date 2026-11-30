@@ -77,8 +77,10 @@ def starters(model: str) -> dict[str, ExperimentSpec]:
     return {"persona": persona, "atlas": atlas, "discovery": discovery}
 
 
-def estimate_tokens(spec: ExperimentSpec, count: Callable[[str], int]) -> int:
-    return sum(spec.samples * (count(p) + spec.max_new_tokens) for s in spec.sets for p in s.prompts)
+def estimate_tokens(spec: ExperimentSpec, count: Callable[[SetSpec, str], int]) -> int:
+    """Tokens a run stores at most: per run, the prompt as fed to the model plus max_new_tokens. count(set, prompt)
+    counts the formatted prompt (format_prompt: the chat template and the set's system prompt included)."""
+    return sum(spec.samples * (count(s, p) + spec.max_new_tokens) for s in spec.sets for p in s.prompts)
 
 
 def validate(spec: ExperimentSpec, count: Callable[[str], int], known_models: list[str]) -> list[str]:

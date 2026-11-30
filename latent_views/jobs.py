@@ -24,6 +24,10 @@ class JobBusy(Exception):
     pass
 
 
+class Pooled(Exception):
+    """An experiment that other experiments pool cannot be deleted (they could no longer be opened)."""
+
+
 class Jobs:
     def __init__(self, rt, store: Store):
         self.rt, self.store = rt, store
@@ -62,14 +66,23 @@ class Jobs:
             self._launch(eid, spec, "discovery", lambda: self._discover(eid, variant, tuple(ks)))
 
     def delete(self, eid: str) -> None:
-        """Delete an experiment unless the running job uses it (raises JobBusy); the check and the delete are one
-        step, so a job cannot start on it in between."""
+        """Delete an experiment unless the running job uses it (raises JobBusy) or another experiment pools it
+        (raises Pooled, naming them); the checks and the delete are one step, so a job cannot start on it in
+        between."""
         with self._guard:
             running, spec = self.running()
             if eid == running:
                 raise JobBusy(f"Experiment '{eid}' is the running job; wait for it to finish.")
             if spec is not None and eid in spec.pool:
                 raise JobBusy(f"The running job pools experiment '{eid}'; wait for it to finish.")
+            users = self.store.pooled_by(eid)
+            if users:
+                try:
+                    name = self.store.spec(eid).name
+                except (ValueError, KeyError, TypeError, OSError):
+                    name = eid
+                raise Pooled(f"'{name}' is pooled by: {', '.join(f'{n!r} ({i})' for i, n in users)}. "
+                             f"Delete those first.")
             self.store.delete(eid)
 
     def _check_idle(self) -> None:

@@ -16,9 +16,15 @@ from latent_views.store import Store, TokenRow
 MODEL = "unsloth/Qwen3.5-2B"
 
 
+def stub_template(messages, **kw):
+    """A trivial chat template: the messages' contents (the system prompt included), one word per token."""
+    return " ".join(m["content"] for m in messages)
+
+
 def stub_rt(n_layers=3, d=16):
     """What make_app needs from a runtime when no model is touched (see make_app's docstring)."""
     return SimpleNamespace(name=MODEL, lock=threading.RLock(), encode=lambda text: [0] * len(text.split()),
+                           tok=SimpleNamespace(apply_chat_template=stub_template),
                            layers=[None] * n_layers, model=SimpleNamespace(config=SimpleNamespace(hidden_size=d)))
 
 
@@ -187,6 +193,11 @@ def test_create_rejects_malformed(client):
 def test_estimate(client):
     e = client.post("/api/estimate", json=persona()).json()
     assert e["ok"] and e["errors"] == [] and e["tokens"] > 0 and e["bytes"] == e["tokens"] * 4 * 16 * 2
+    # the formatted prompt is counted: set A's system prompt too (the stub template keeps every message's words)
+    spec = starters(MODEL)["persona"]
+    words = lambda s, p: len(((s.system + " ") if s.system else "").split() + p.split())
+    assert e["tokens"] == sum(spec.samples * (words(s, p) + spec.max_new_tokens) for s in spec.sets for p in s.prompts)
+    assert e["tokens"] > sum(spec.samples * (len(p.split()) + spec.max_new_tokens) for s in spec.sets for p in s.prompts)
 
 
 def test_create_refuses_when_disk_short(client, monkeypatch):
@@ -238,14 +249,16 @@ def test_labels_roundtrip_and_validation(setup):
     client.get(f"/api/experiments/{eid}/view", params={"layer": 1, "mode": "token"})
     client.get(f"/api/experiments/{eid}/scores")
     lab = [{"name": "early", "color": "#123456", "spans": [[r, 3, 5] for r in range(0, 16, 2)]}]
+    cache = store.cache_dir(eid)
+    kept = {p.name: p.stat().st_mtime_ns for p in [cache / "scores.json", *cache.glob("view-*.npz")]}
     assert client.put(f"/api/experiments/{eid}/labels", json=lab).status_code == 200
     assert client.get(f"/api/experiments/{eid}/labels").json() == lab
-    cache = store.cache_dir(eid)
-    assert not (cache / "scores.json").exists() and not list(cache.glob("view-*.npz"))
-    s = client.get(f"/api/experiments/{eid}/scores").json()
-    assert "early" in s["token"][0]
+    # the geometry and set scores do not depend on the labels: kept as they were
+    assert {p.name: p.stat().st_mtime_ns for p in [cache / "scores.json", *cache.glob("view-*.npz")]} == kept
     v = client.get(f"/api/experiments/{eid}/view", params={"layer": 1, "mode": "token"}).json()
-    assert "early" in v["scores"]
+    assert "early" in v["scores"] and "A" in v["scores"]
+    s = client.get(f"/api/experiments/{eid}/scores").json()
+    assert "early" in s["token"][1] and "A" in s["token"][0]
     for bad in ([{"name": "x", "color": "#000000", "spans": [[999, 0, 1]]}],
                 [{"name": "x", "color": "#000000", "spans": [[0, 4, 2]]}],
                 [{"name": "x", "color": "#000000", "spans": [[0, 0, 9]]}],
@@ -415,31 +428,95 @@ def test_recompute_while_job_runs_is_409_at_once(setup, monkeypatch):
     assert client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"}).status_code == 200
 
 
+SPANS = [[r, 3, 5] for r in range(0, 16, 2)]
+
+
 def test_stale_compute_not_saved_after_delete_of_another(setup, make_experiment, monkeypatch):
-    # a compute starts, a labels PUT invalidates it, a DELETE of another experiment follows: the stale result
-    # must still not be saved
+    # a label-score compute starts, a labels PUT invalidates it, a DELETE of another experiment follows: the stale
+    # result must still not be saved
     client, store, eid = setup
     other, _ = make_experiment(store, name="other")
+    assert client.put(f"/api/experiments/{eid}/labels",
+                      json=[{"name": "early", "color": "#123456", "spans": SPANS}]).status_code == 200
     started, release = threading.Event(), threading.Event()
-    real = server.layer_view
+    real = server.label_scores
 
     def slow(*a, **kw):
         started.set()
         release.wait(10)
         return real(*a, **kw)
-    monkeypatch.setattr(server, "layer_view", slow)
+    monkeypatch.setattr(server, "label_scores", slow)
     out = {}
     th = threading.Thread(target=lambda: out.update(
         r=client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"})))
     th.start()
     assert started.wait(10)
-    lab = [{"name": "late", "color": "#123456", "spans": [[0, 3, 5]]}]
+    lab = [{"name": "late", "color": "#123456", "spans": SPANS}]
     assert client.put(f"/api/experiments/{eid}/labels", json=lab).status_code == 200
     assert client.delete(f"/api/experiments/{other}").status_code == 200
     release.set()
     th.join(10)
     assert out["r"].status_code == 200
-    assert not list(store.cache_dir(eid).glob("view-*.npz"))  # the stale view was refused
-    monkeypatch.setattr(server, "layer_view", real)
+    assert (store.cache_dir(eid) / "view-token-L0.npz").exists()  # the view does not depend on the labels
+    assert not (store.cache_dir(eid) / "label-scores-token.json").exists()  # the stale label scores were refused
+    monkeypatch.setattr(server, "label_scores", real)
     v = client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"}).json()
-    assert "late" in v["scores"] and (store.cache_dir(eid) / "view-token-L0.npz").exists()
+    assert "late" in v["scores"] and "early" not in v["scores"]
+    assert "late" in client.get(f"/api/experiments/{eid}/scores").json()["token"][0]
+
+
+def test_label_save_keeps_views_and_computes_one_layer(setup, monkeypatch):
+    """A labels PUT leaves the views and set scores; /view computes its own layer's label scores only, and /scores
+    computes nothing (it never holds the GPU for long)."""
+    client, store, eid = setup
+    for k in range(4):
+        client.get(f"/api/experiments/{eid}/view", params={"layer": k, "mode": "token"})
+    client.get(f"/api/experiments/{eid}/scores")
+
+    def no_views(*a, **kw):
+        raise AssertionError("a view was recomputed")
+    monkeypatch.setattr(server, "layer_view", no_views)
+    calls, real = [], server.label_scores
+    monkeypatch.setattr(server, "label_scores", lambda ds, k, mode: calls.append((k, mode)) or real(ds, k, mode))
+    assert client.put(f"/api/experiments/{eid}/labels",
+                      json=[{"name": "early", "color": "#123456", "spans": SPANS}]).status_code == 200
+    s = client.get(f"/api/experiments/{eid}/scores").json()
+    assert calls == [] and all("early" not in sc and "A" in sc for sc in s["token"])
+    v = client.get(f"/api/experiments/{eid}/view", params={"layer": 2, "mode": "token"}).json()
+    assert calls == [(2, "token")] and v["scores"]["early"]["acc"] is not None and "A" in v["scores"]
+    client.get(f"/api/experiments/{eid}/view", params={"layer": 2, "mode": "token"})
+    assert calls == [(2, "token")]  # cached
+    s = client.get(f"/api/experiments/{eid}/scores").json()
+    assert "early" in s["token"][2] and "early" not in s["token"][1]
+    assert client.put(f"/api/experiments/{eid}/labels", json=[]).status_code == 200
+    v = client.get(f"/api/experiments/{eid}/view", params={"layer": 2, "mode": "token"}).json()
+    assert set(v["scores"]) == {"A", "B"} and calls == [(2, "token")]
+
+
+def test_legacy_view_with_label_scores_is_filtered(setup):
+    """Views cached before label scores were kept apart embed them: the label entries are dropped."""
+    client, store, eid = setup
+    from latent_views.analysis import load_view, save_view
+    client.get(f"/api/experiments/{eid}/view", params={"layer": 0, "mode": "token"})
+    cache = store.cache_dir(eid)
+    v = load_view(cache, "token", 0)
+    v["scores"]["gone"] = v["scores"]["A"]
+    save_view(cache, "token", 0, v)
+    assert set(client.get(f"/api/experiments/{eid}/view",
+                          params={"layer": 0, "mode": "token"}).json()["scores"]) == {"A", "B"}
+
+
+def test_delete_refused_while_pooled(setup, make_experiment):
+    client, store, eid = setup
+    a, _ = make_experiment(store, name="pools it", pool=[eid], seed=1)
+    b, _ = make_experiment(store, name="also pools it", pool=[eid], seed=2)
+    r = client.delete(f"/api/experiments/{eid}")
+    assert r.status_code == 409
+    d = r.json()["detail"]
+    assert d.startswith("'synthetic' is pooled by: ") and d.endswith(". Delete those first.")
+    assert "'pools it'" in d and "'also pools it'" in d and a in d and b in d
+    assert (store.root / eid).exists()
+    assert client.get(f"/api/experiments/{a}/view", params={"layer": 0, "mode": "token"}).status_code == 200
+    assert client.delete(f"/api/experiments/{a}").status_code == 200
+    assert client.delete(f"/api/experiments/{b}").status_code == 200
+    assert client.delete(f"/api/experiments/{eid}").status_code == 200

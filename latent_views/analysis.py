@@ -253,7 +253,7 @@ def _points(ds: Dataset, X: np.ndarray, mode: Mode) -> dict:
     return dict(P=P, rows=ids, sets=t.set[rows[first]], groups=groups[first], labels=labs)
 
 
-def _scores(ds: Dataset, pts: dict, mode: Mode) -> dict[str, dict]:
+def _set_scores(ds: Dataset, pts: dict, mode: Mode) -> dict[str, dict]:
     P, sets, groups = pts["P"], pts["sets"], pts["groups"]
     method = "diff_means" if mode == "run" else "auto"
     out: dict[str, dict] = {}
@@ -264,10 +264,21 @@ def _scores(ds: Dataset, pts: dict, mode: Mode) -> dict[str, dict]:
     else:
         for i, name in enumerate(names):
             out[name] = separability(P, sets == i, groups, method=method)
+    return out
+
+
+def _label_scores(ds: Dataset, pts: dict, mode: Mode) -> dict[str, dict]:
+    method = "diff_means" if mode == "run" else "auto"
+    names = [s.name for s in ds.sets]
+    out: dict[str, dict] = {}
     for lab, y in zip(ds.labels, pts["labels"]):
         key = lab["name"] if lab["name"] not in names else f"label: {lab['name']}"
-        out[key] = separability(P, y, groups, method=method)
+        out[key] = separability(pts["P"], y, pts["groups"], method=method)
     return out
+
+
+def _scores(ds: Dataset, pts: dict, mode: Mode) -> dict[str, dict]:
+    return {**_set_scores(ds, pts, mode), **_label_scores(ds, pts, mode)}
 
 
 def layer_scores(ds: Dataset, k: int, mode: Mode) -> dict[str, dict]:
@@ -281,6 +292,14 @@ def layer_scores(ds: Dataset, k: int, mode: Mode) -> dict[str, dict]:
     a hand label when at least half of its generated tokens are labelled. A label whose name is also a set's name
     is keyed "label: <name>"."""
     return _scores(ds, _points(ds, ds.layer(k), mode), mode)
+
+
+def label_scores(ds: Dataset, k: int, mode: Mode) -> dict[str, dict]:
+    """The hand-label part of layer_scores alone (no states are read when there are no labels). The map's geometry
+    and set scores do not depend on the labels, so a label change recomputes only these."""
+    if not ds.labels:
+        return {}
+    return _label_scores(ds, _points(ds, ds.layer(k), mode), mode)
 
 
 def direction(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, float]:
@@ -367,7 +386,8 @@ def regions(X: np.ndarray, set_ids: np.ndarray, coords: np.ndarray | None = None
 def layer_view(ds: Dataset, k: int, mode: Mode, prev_components: np.ndarray | None) -> dict:
     """The map at readout point k: "coords" (float32 [3 * n], x y z per point), "rows" (token row indices in token
     mode, run ids in run mode; runs without generated tokens are absent), "var_ratio" [3], "components" [3, d] (sign
-    aligned to prev_components), "scores" (layer_scores), "regions" (atlas experiments, else None)."""
+    aligned to prev_components), "scores" (the set part of layer_scores: independent of the hand labels, so a label
+    change leaves the view valid; see label_scores), "regions" (atlas experiments, else None)."""
     pts = _points(ds, ds.layer(k), mode)
     coords, comps, _, var = pca(pts["P"], 3)
     aligned = align_signs(prev_components, comps)
@@ -376,7 +396,7 @@ def layer_view(ds: Dataset, k: int, mode: Mode, prev_components: np.ndarray | No
     if ds.spec.type == "atlas":
         reg = regions(pts["P"], np.array([ds.sets[s].name for s in pts["sets"]], dtype=object), coords)
     return dict(coords=coords.reshape(-1).astype(np.float32), rows=pts["rows"].astype(np.int64), var_ratio=var,
-                components=aligned, scores=_scores(ds, pts, mode), regions=reg)
+                components=aligned, scores=_set_scores(ds, pts, mode), regions=reg)
 
 
 def _view_path(cache: Path, mode: Mode, k: int) -> Path:
@@ -408,7 +428,8 @@ def _write_atomic(path: Path, write: Callable[[object], None]) -> None:
 def analyse(ds: Dataset, store: Store, eid: str,
             progress: Callable[[int, int], None] = lambda done, total: None) -> None:
     """Every layer's view in both modes (signs aligned from point 0 upward) into cache/view-{mode}-L{k}.npz, the
-    scores of every layer into cache/scores.json ({"token": [per layer {name: score}], "run": [...]}), and for
+    set scores of every layer into cache/scores.json ({"token": [per layer {set name: score}], "run": [...]}; hand
+    label scores are kept apart, see label_scores), and for
     two-set datasets the divergence heatmap into cache/divergence.npy. progress(done, total) counts layers."""
     cache = store.cache_dir(eid)
     prev: dict[str, np.ndarray | None] = {"token": None, "run": None}

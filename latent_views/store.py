@@ -211,6 +211,20 @@ class Store:
                 os.truncate(p, n * row_bytes)
         self._update_meta(eid, n_tokens=n)
 
+    def pooled_by(self, eid: str) -> list[tuple[str, str]]:
+        """[(id, name)] of the other experiments whose spec pools eid (unreadable ones are skipped)."""
+        out = []
+        for d in sorted(p for p in self.root.iterdir() if p.is_dir() and (p / "experiment.json").exists()):
+            if d.name == eid:
+                continue
+            try:
+                s = self._read(d.name)["spec"]
+                if eid in s.get("pool", []):
+                    out.append((d.name, s["name"]))
+            except (ValueError, KeyError, TypeError, OSError):
+                continue
+        return out
+
     def delete(self, eid: str) -> None:
         shutil.rmtree(self.root / eid)
 
@@ -243,7 +257,10 @@ class Store:
         return json.loads(p.read_text()) if p.exists() else []
 
     def save_labels(self, eid: str, labels: list[dict]) -> None:
-        (self.root / eid / "labels.json").write_text(json.dumps(labels))
+        path = self.root / eid / "labels.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(labels))
+        os.replace(tmp, path)
 
     def cache_dir(self, eid: str) -> Path:
         p = self.root / eid / "cache"
