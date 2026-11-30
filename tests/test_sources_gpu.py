@@ -7,7 +7,7 @@ import torch
 from latent_views.capture import capture_experiment, n_points
 from latent_views.dataset import Dataset
 from latent_views.sources import (_head_vectors, _project, component_means, direct, finding_size, means_path,
-                                  resolve, run_ids)
+                                  resolve, run_ids, sample_rows)
 from latent_views.store import ExperimentSpec, SetSpec, Store
 
 pytestmark = pytest.mark.gpu
@@ -77,7 +77,8 @@ def test_direct_sums_to_F(rt, small_real):
     r = direct(rt, ds, store, eid, finding, members, progress=lambda d, t: calls.append((d, t)))
     _check_sum(r)
     _, F_all = finding_size(ds, store, members, 6)
-    assert r["runs_used"] == r["runs_total"] == 6 and not r["sampled"]
+    assert r["runs_used"] == r["runs_total"] == r["runs_baseline"] == 6 and r["runs_members"] == 3
+    assert not r["sampled"]
     assert r["F"] == pytest.approx(F_all, rel=1e-5)  # every run used: the same rows as the whole finding
     kinds = {c["kind"] for c in r["components"]}
     assert kinds >= {"embedding", "linear", "full", "mlp"}
@@ -97,8 +98,8 @@ def test_direct_sums_to_F(rt, small_real):
 
 
 def test_direct_single_run_label(rt, small_real):
-    """A hand label on 3 tokens of one run, with the cap at one run: the 'all generated' mean is that run's
-    generated tokens only, and the shares still add up to F over those rows."""
+    """A hand label on 3 tokens of one run, with the caps at one member run and two baseline runs: the shares still
+    add up to F over exactly those member rows and that baseline sample."""
     store, eid = small_real
     t = store.tokens(eid)
     n_prompt = int(t.is_prompt[t.run == 1].sum())
@@ -106,16 +107,19 @@ def test_direct_single_run_label(rt, small_real):
     ds = Dataset.open(store, eid)
     finding, members = resolve(ds, store, eid, "label", 6, name="three")
     assert len(members) == 3
-    r = direct(rt, ds, store, eid, finding, members, cap=1)
-    assert r["runs_used"] == 1 and r["sampled"] and r["runs_total"] == 6
+    r = direct(rt, ds, store, eid, finding, members, cap=1, baseline_cap=2)
+    assert r["sampled"] and r["runs_members"] == 1 and r["runs_baseline"] == 2 and r["runs_total"] == 6
     _check_sum(r)
+    rm, rb, mem, base, _ = sample_rows(ds, members, 1, 2)
+    assert r["runs_used"] == len(np.union1d(rm, rb)) and r["generated_used"] == len(base)
     h = ds.layer(6)
-    gen1 = np.flatnonzero((ds.tokens.run == 1) & ds.generated())
-    u, _ = finding_size(ds, store, members, 6)
-    F_run = h[members].mean(0, dtype=np.float64) @ u - h[gen1].mean(0, dtype=np.float64) @ u
-    assert r["F"] == pytest.approx(F_run, rel=1e-5)
-    # the whole experiment, no cap: also adds up
-    _check_sum(direct(rt, ds, store, eid, finding, members))
+    u, F_all = finding_size(ds, store, members, 6)
+    F_s = h[mem].mean(0, dtype=np.float64) @ u - h[base].mean(0, dtype=np.float64) @ u
+    assert r["F"] == pytest.approx(F_s, rel=1e-5) and r["F_all"] == pytest.approx(F_all, rel=1e-9)
+    # the whole experiment, no cap: also adds up, and is the whole finding's F
+    r = direct(rt, ds, store, eid, finding, members)
+    _check_sum(r)
+    assert not r["sampled"] and r["F"] == pytest.approx(F_all, rel=1e-5)
 
 
 def test_direct_writes_means(rt, small_real):

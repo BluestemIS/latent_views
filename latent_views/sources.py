@@ -19,7 +19,7 @@ from latent_views.dataset import Dataset
 from latent_views.store import Store, _slug
 
 __all__ = ["Finding", "FindingError", "resolve", "spans_hash", "finding_size", "select_runs", "run_ids", "save", "load",
-           "direct", "means_path", "component_means"]
+           "sample_rows", "direct", "means_path", "component_means"]
 
 
 class FindingError(Exception):
@@ -128,6 +128,29 @@ def select_runs(ds: Dataset, members: np.ndarray, cap: int = 200, seed: int = 0)
     return np.concatenate([with_member, extra])
 
 
+def sample_rows(ds: Dataset, members: np.ndarray, cap: int = 200, baseline_cap: int = 100, seed: int = 0
+                ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    """(member runs, baseline runs, member rows, baseline rows, sampled). With at most `cap` runs with generated
+    tokens, every run serves both sides (exact for the whole finding). Otherwise the member side is up to `cap` member
+    runs (seeded) and the baseline is a uniform seeded sample of `baseline_cap` runs from every run with generated
+    tokens, members or not, so it stays the average token. Member rows are the members in the member runs; baseline
+    rows are all generated rows of the baseline runs."""
+    t, gen = ds.tokens, ds.generated()
+    members = np.asarray(members)
+    all_runs = np.unique(t.run[gen])
+    with_member = np.unique(t.run[members])
+    sampled = len(all_runs) > cap
+    if not sampled:
+        rm, rb = with_member, all_runs
+    else:
+        rm = np.sort(select_runs(ds, members, cap, seed)[:min(cap, len(with_member))])
+        rng = np.random.default_rng([seed, 1])
+        rb = np.sort(rng.choice(all_runs, min(baseline_cap, len(all_runs)), replace=False))
+    mem = members[np.isin(t.run[members], rm)]
+    base = np.flatnonzero(np.isin(t.run, rb) & gen)
+    return rm, rb, mem, base, sampled
+
+
 def run_ids(ds: Dataset, store: Store, run: int) -> list[int]:
     """The run's token ids, prompt then generated (pooled runs are looked up by their renumbered id)."""
     rows = np.flatnonzero(ds.tokens.run == run)
@@ -192,44 +215,44 @@ def _project(rt, cap, nodes: list[Node], V: dict[int, torch.Tensor], u_t: torch.
 
 
 def direct(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: np.ndarray, cap: int = 200,
-           progress: Callable[[int, int], None] = lambda done, total: None) -> dict:
-    """Each component's share of F: its mean write along u over the members minus over all generated tokens, over the
-    runs used (select_runs). The shares sum to F computed from the stored states over the same rows, which is the F
-    reported (the whole finding's is F_all). Also writes each counted node's mean activation over the generated tokens
-    of the runs used to means_path (the ablation baseline)."""
+           baseline_cap: int = 100, progress: Callable[[int, int], None] = lambda done, total: None) -> dict:
+    """Each component's share of F: its mean write along u over the member rows minus over the baseline rows
+    (sample_rows). The shares sum to F computed from the stored states over the same two row sets, which is the F
+    reported (the whole finding's is F_all; they are equal when not sampled). Also writes each counted node's mean
+    activation over the baseline rows to means_path (the ablation baseline)."""
     L = finding.layer
     u, F_all = finding_size(ds, store, members, L)
-    t, gen_all = ds.tokens, ds.generated()
-    runs = select_runs(ds, members, cap)
-    runs_total = len(np.unique(t.run[gen_all]))
-    is_member = np.zeros(len(t), bool)
-    is_member[np.asarray(members)] = True
+    t = ds.tokens
+    rm, rb, used_mem, used_gen, sampled = sample_rows(ds, members, cap, baseline_cap)
+    runs = np.union1d(rm, rb)
+    in_mem = np.zeros(len(t), bool)
+    in_mem[used_mem] = True
+    in_base = np.zeros(len(t), bool)
+    in_base[used_gen] = True
     nodes, V, u_t = _head_vectors(rt, u, L)
     C = len(nodes)
     mem_sum = torch.zeros(C, dtype=torch.float64, device=rt.dev)
     gen_sum = torch.zeros(C, dtype=torch.float64, device=rt.dev)
     act_sum = {n: None for n in nodes}
-    used_mem, used_gen = [], []
     with rt.lock, torch.inference_mode():
         for i, run in enumerate(runs):
             rows = np.flatnonzero(t.run == run)
             rows = rows[np.argsort(t.pos[rows], kind="stable")]
             ids = run_ids(ds, store, int(run))
-            g, m = gen_all[rows], is_member[rows]
-            used_mem.append(rows[m])
-            used_gen.append(rows[g])
+            g, m = in_base[rows], in_mem[rows]
             c = forward(rt, ids, keep=True, positions=[len(ids) - 1])
             proj = _project(rt, c, nodes, V, u_t)
             gm, mm = torch.from_numpy(g).to(rt.dev), torch.from_numpy(m).to(rt.dev)
-            gen_sum += proj[gm].double().sum(0)
-            mem_sum += proj[mm].double().sum(0)
-            for n, x in head_acts(rt, c).items():
-                if n.layer < L:
-                    s = x[gm].double().sum(0)
-                    act_sum[n] = s if act_sum[n] is None else act_sum[n] + s
+            if g.any():
+                gen_sum += proj[gm].double().sum(0)
+                for n, x in head_acts(rt, c).items():
+                    if n.layer < L:
+                        s = x[gm].double().sum(0)
+                        act_sum[n] = s if act_sum[n] is None else act_sum[n] + s
+            if m.any():
+                mem_sum += proj[mm].double().sum(0)
             del c, proj
             progress(i + 1, len(runs))
-    used_mem, used_gen = np.concatenate(used_mem), np.concatenate(used_gen)
     n_mem, n_gen = len(used_mem), len(used_gen)
     node_shares = (mem_sum / n_mem - gen_sum / n_gen).cpu().numpy()
 
@@ -253,6 +276,7 @@ def direct(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
     means = {n.key(): (s / n_gen).float().cpu().numpy() for n, s in act_sum.items()}
     _write_atomic(means_path(store, eid, finding.key()), lambda f: np.savez(f, **means))
     return {"finding": finding.to_dict(), "layer": L, "F": F, "F_all": F_all, "runs_used": len(runs),
-            "runs_total": runs_total, "sampled": len(runs) < runs_total, "members_used": n_mem,
+            "runs_total": len(np.unique(t.run[ds.generated()])), "runs_members": len(rm), "runs_baseline": len(rb),
+            "sampled": sampled, "members_used": n_mem,
             "generated_used": n_gen, "sum_shares": total, "rounding": abs(total - F) / abs(F),
             "components": comps, "by_layer": by_layer}

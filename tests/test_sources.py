@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 
 from latent_views.dataset import Dataset
-from latent_views.sources import (Finding, FindingError, finding_size, load, resolve, run_ids, save, select_runs,
-                                  spans_hash)
+from latent_views.sources import (Finding, FindingError, finding_size, load, resolve, run_ids, sample_rows, save,
+                                  select_runs, spans_hash)
 
 
 def test_resolve_set_and_label(synthetic_store):
@@ -149,3 +149,37 @@ def test_resolve_duplicate_set_name(make_experiment, tmp_path):
     ds = Dataset.open(store, eid)
     with pytest.raises(FindingError, match="'A'"):
         resolve(ds, store, eid, "set", 3, name="A")
+
+
+def test_sample_rows_all_runs_when_few(synthetic_store):
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    _, m = resolve(ds, store, eid, "set", 3, name="A")
+    rm, rb, mem, base, sampled = sample_rows(ds, m, cap=16, baseline_cap=2)
+    assert not sampled and len(rm) == 8 and len(rb) == 16
+    assert np.array_equal(mem, m) and np.array_equal(base, np.flatnonzero(ds.generated()))
+
+
+def test_sample_rows_baseline_is_representative(make_experiment, tmp_path):
+    """Set A is 10% of 200 runs and sits +3 along u at point 2. With the caps far below 200 runs, the member side
+    takes up to `cap` member runs and the baseline is all generated rows of a uniform sample of `baseline_cap` runs,
+    so F from the samples stays near the whole finding's F (a baseline drawn mostly from member runs would give
+    about half of it)."""
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    eid, _ = make_experiment(store, sets={"A": [f"a{i}" for i in range(10)], "B": [f"b{i}" for i in range(90)]},
+                             samples=2, prompt_sd=0.1)
+    ds = Dataset.open(store, eid)
+    _, m = resolve(ds, store, eid, "set", 2, name="A")
+    u, F_all = finding_size(ds, store, m, 2)
+    rm, rb, mem, base, sampled = sample_rows(ds, m, cap=10, baseline_cap=60)
+    t = ds.tokens
+    assert sampled and len(rm) == 10 and len(rb) == 60
+    assert set(t.run[mem].tolist()) == set(rm.tolist()) and np.isin(mem, m).all()
+    assert np.array_equal(base, np.flatnonzero(np.isin(t.run, rb) & ds.generated()))
+    assert len(set(rb.tolist()) - set(rm.tolist())) > 40  # drawn from every run, not member runs first
+    h = ds.layer(2)
+    F = h[mem].mean(0, dtype=np.float64) @ u - h[base].mean(0, dtype=np.float64) @ u
+    assert abs(F - F_all) < 0.1 * abs(F_all), (F, F_all)
+    rm2, rb2, *_ = sample_rows(ds, m, cap=10, baseline_cap=60)
+    assert np.array_equal(rm, rm2) and np.array_equal(rb, rb2)  # seeded
