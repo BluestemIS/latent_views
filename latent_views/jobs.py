@@ -1,4 +1,5 @@
-"""The single background job: capture -> analysis -> discovery for a new experiment, or discovery alone for a done one.
+"""The single background job: capture -> analysis -> discovery for a new experiment, or discovery alone for a done one,
+or a finding's sources (direct contribution, or ablation of its top components) on a done one.
 
 One job runs at a time, in a daemon thread that holds rt.lock for the whole job: capture runs the model, and analysis
 and discovery use the GPU (without the model) right after it, so nothing else should run the model meanwhile.
@@ -9,13 +10,16 @@ import threading
 from collections.abc import Callable
 from typing import Literal
 
+import numpy as np
+
+from latent_views import sources
 from latent_views.analysis import analyse
 from latent_views.capture import capture_experiment, d_model, n_points
 from latent_views.dataset import Dataset
 from latent_views.discovery import discover
 from latent_views.store import ExperimentSpec, Store
 
-Stage = Literal["capture", "analysis", "discovery"]
+Stage = Literal["capture", "analysis", "discovery", "sources"]
 DEFAULT_KS = (8, 16, 32)
 DISCOVERY_FAILED = "Discovery failed: "
 
@@ -64,6 +68,17 @@ class Jobs:
             self._check_idle()
             spec = self.store.spec(eid)
             self._launch(eid, spec, "discovery", lambda: self._discover(eid, variant, tuple(ks)))
+
+    def start_sources(self, eid: str, finding: sources.Finding, members: np.ndarray,
+                      what: Literal["direct", "ablate"], top: int = 20) -> None:
+        """Direct contribution of every component to a resolved finding (saved as its result), or mean ablation of
+        its top `top` components by direct share (which updates that result), on a done experiment."""
+        if what not in ("direct", "ablate"):
+            raise ValueError(f"what is direct or ablate, not {what!r}")
+        with self._guard:
+            self._check_idle()
+            spec = self.store.spec(eid)
+            self._launch(eid, spec, "sources", lambda: self._sources(eid, finding, members, what, top))
 
     def delete(self, eid: str) -> None:
         """Delete an experiment unless the running job uses it (raises JobBusy) or another experiment pools it
@@ -137,3 +152,13 @@ class Jobs:
             raise
         if (self.store.meta(eid).get("error") or "").startswith(DISCOVERY_FAILED):
             self.store.set_status(eid, "done")
+
+    def _sources(self, eid: str, finding: sources.Finding, members: np.ndarray, what: Literal["direct", "ablate"],
+                 top: int) -> None:
+        ds = Dataset.open(self.store, eid)
+        progress = self._stage("sources")
+        if what == "direct":
+            result = sources.direct(self.rt, ds, self.store, eid, finding, members, progress=progress)
+            sources.save(self.store, eid, finding, result)
+        else:
+            sources.ablate(self.rt, ds, self.store, eid, finding, members, top=top, progress=progress)

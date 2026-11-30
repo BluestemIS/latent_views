@@ -1,3 +1,6 @@
+import threading
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -189,3 +192,78 @@ def test_disagree_flag():
     """Direct and ablation fractions disagree when they differ by more than half of the larger one."""
     assert disagree(0.4, 0.1) and disagree(0.1, 0.4) and disagree(0.3, -0.3)
     assert not disagree(0.4, 0.3) and not disagree(-0.4, -0.3) and not disagree(0.0, 0.0)
+
+
+def _fake_direct(store, eid, finding, F, **extra):
+    """A saved direct result with one testable node (L0.MLP, mean 0) and its means file, without the GPU."""
+    from latent_views.sources import means_path
+    comps = [{"key": "embed", "kind": "embedding", "layer": -1, "share": 0.1 * F, "frac": 0.1, "ablation": None},
+             {"key": "L0.MLP", "kind": "mlp", "layer": 0, "share": 0.9 * F, "frac": 0.9, "ablation": None}]
+    save(store, eid, finding, {"layer": finding.layer, "F": F, "components": comps, **extra})
+    np.savez(means_path(store, eid, finding.key()), **{"L0.MLP": np.zeros(16, np.float32)})
+
+
+class _Layer:
+    def register_forward_hook(self, fn):
+        self.hook = fn
+        return SimpleNamespace(remove=lambda: None)
+
+
+def test_ablate_without_caps_asks_for_direct(synthetic_store):
+    """A result saved without the direct pass's caps (not from direct) is not ablatable: a sentence, not KeyError."""
+    from latent_views.sources import ablate
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    f, m = resolve(ds, store, eid, "set", 3, name="A")
+    _fake_direct(store, eid, f, 1.0)
+    with pytest.raises(FindingError, match="Run direct contribution first."):
+        ablate(None, ds, store, eid, f, m)
+
+
+@pytest.mark.parametrize("flip", [0.0, -1.0])
+def test_ablate_refuses_vanished_or_flipped_finding(synthetic_store, monkeypatch, flip):
+    """When the clean replay gives the finding no size, or the opposite sign to the direct pass's F, the fractions
+    would be meaningless or inverted: a FindingError sentence instead."""
+    import torch
+    from latent_views import sources
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    f, m = resolve(ds, store, eid, "set", 3, name="A")
+    u, F = finding_size(ds, store, m, 3)
+    _fake_direct(store, eid, f, F, cap=200, baseline_cap=100)
+    _, _, base = sources._ablation_rows(ds, m, {"cap": 200, "baseline_cap": 100})
+    base_proj = float(ds.layer(3)[base].mean(0, dtype=np.float64) @ u)
+    rt = SimpleNamespace(dev="cpu", lock=threading.RLock(), layers=[_Layer() for _ in range(3)])
+    c = base_proj + flip * F  # every position projects to c: F_clean = flip * F
+
+    def fake_forward(rt_, ids, rows, positions=None):
+        x = torch.tensor(np.tile(c * u, (len(rows), len(ids), 1)), dtype=torch.float32)
+        rt_.layers[2].hook(None, None, (x,))
+    monkeypatch.setattr(sources, "forward", fake_forward)
+    with pytest.raises(FindingError) as e:
+        sources.ablate(rt, ds, store, eid, f, m)
+    assert str(e.value).endswith(".") and ("opposite" in str(e.value) if flip else "no size" in str(e.value))
+
+
+def test_ablate_records_tested_count(synthetic_store, monkeypatch):
+    """ablation_top is the number of nodes tested (fewer than top when fewer nodes exist)."""
+    import torch
+    from latent_views import sources
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    f, m = resolve(ds, store, eid, "set", 3, name="A")
+    u, F = finding_size(ds, store, m, 3)
+    _fake_direct(store, eid, f, F, cap=200, baseline_cap=100)
+    rt = SimpleNamespace(dev="cpu", lock=threading.RLock(), layers=[_Layer() for _ in range(3)])
+    h = torch.tensor(ds.layer(3), dtype=torch.float32)
+    t = ds.tokens
+
+    def fake_forward(rt_, ids, rows, positions=None):  # replays the stored states of the run with these rows
+        run = fake_forward.runs.pop(0)
+        r = np.flatnonzero(t.run == run)
+        r = r[np.argsort(t.pos[r], kind="stable")]
+        rt_.layers[2].hook(None, None, (h[r][None].expand(len(rows), -1, -1),))
+    fake_forward.runs = list(sources._ablation_rows(ds, m, {"cap": 200, "baseline_cap": 100})[0])
+    monkeypatch.setattr(sources, "forward", fake_forward)
+    a = sources.ablate(rt, ds, store, eid, f, m, top=20)
+    assert a["ablation_top"] == 1 and a["F_clean"] == pytest.approx(F, rel=1e-3)

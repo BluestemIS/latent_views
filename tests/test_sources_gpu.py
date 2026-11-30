@@ -277,3 +277,44 @@ def test_ablate_shared_early_layers(rt, small_real, monkeypatch):
         if a["ablation"] is not None:
             assert a["ablation"]["effect"] == pytest.approx(b["ablation"]["effect"], abs=2e-2 * abs(full["F_clean"]))
     assert shared["F_clean"] == pytest.approx(full["F_clean"], rel=1e-2)
+
+
+def test_api_direct_then_ablate(rt, small_real):
+    """Through the HTTP API on the real model: POST runs direct contribution as a job and saves it; a second POST is
+    cached; ablating the top 3 updates the result; the list shows it."""
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from latent_views import server
+    store, eid = small_real
+    client = TestClient(server.make_app(rt, store))
+
+    def wait():
+        end = time.time() + 600
+        while time.time() < end:
+            s = client.get("/api/job").json()
+            if s["stage"] is None:
+                return s
+            time.sleep(0.2)
+        raise AssertionError("job did not finish")
+
+    base = f"/api/experiments/{eid}/sources"
+    for p in store.cache_dir(eid).glob("sources-set-L7-b*"):
+        p.unlink()
+    r = client.post(base, json={"kind": "set", "layer": 7, "name": "B"})
+    assert r.status_code == 202 and r.json() == {"key": "set-L7-b"}
+    s = wait()
+    assert s["error"] is None and s["done"] == s["total"] > 0
+    d = client.get(f"{base}/set-L7-b").json()
+    _check_sum(d)
+    assert all(c["ablation"] is None for c in d["components"])
+    assert client.post(base, json={"kind": "set", "layer": 7, "name": "B"}).json() == {"key": "set-L7-b",
+                                                                                      "cached": True}
+    assert client.post(f"{base}/set-L7-b/ablate", json={"top": 3}).status_code == 202
+    s = wait()
+    assert s["error"] is None
+    a = client.get(f"{base}/set-L7-b").json()
+    assert a["ablation_top"] == 3 and sum(c["ablation"] is not None for c in a["components"]) == 3
+    assert a["F_clean"] == pytest.approx(a["F"], rel=3e-2)
+    assert {"key": "set-L7-b", "finding": a["finding"], "has_ablation": True} in client.get(base).json()

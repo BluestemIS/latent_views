@@ -316,12 +316,14 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
     average token) is the direct pass's, from the stored states over its baseline rows, and is not re-ablated, so it
     cancels in the effect. F_clean = mean_members(h_L . u)_clean - that baseline, the finding's size on the tested
     rows (equal to the stored states' value to bf16 noise; to F when every member run is tested). An ablation's frac
-    is effect / F_clean, compared with the direct frac for the disagree flag. Saves and returns the updated result."""
+    is effect / F_clean, compared with the direct frac for the disagree flag. A clean replay that gives the finding
+    no size or the opposite sign to the direct pass's F raises FindingError. Saves and returns the updated result
+    (ablation_top: the number of nodes tested)."""
     if not 1 <= top <= ABLATION_MAX_TOP:
         raise ValueError(f"top must be 1 to {ABLATION_MAX_TOP}, not {top}")
     result = load(store, eid, finding.key())
     means = component_means(store, eid, finding.key())
-    if result is None or means is None:
+    if result is None or means is None or "cap" not in result or "baseline_cap" not in result:
         raise FindingError("Run direct contribution first.")
     L = finding.layer
     u, _ = finding_size(ds, store, members, L)
@@ -362,6 +364,14 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
             progress(i + 1, len(rm))
     proj = (sums / len(mem)).cpu().numpy()  # members' mean h_L . u per row: clean, then each ablated node
     F_clean = float(proj[0] - base_proj)
+    F = result["F"]
+    if abs(F_clean) <= 1e-3 * abs(F):
+        raise FindingError(f"Replaying the tested runs gives the finding no size at layer {L} (direct contribution "
+                           f"measured {F:.4g}), so ablation effects cannot be expressed as fractions of it.")
+    if (F_clean > 0) != (F > 0):
+        raise FindingError(f"Replaying the tested runs gives the finding the opposite sign at layer {L} "
+                           f"({F_clean:.4g}; direct contribution measured {F:.4g}), so ablation effects cannot be "
+                           f"compared with direct shares.")
     for c in comps:
         c["ablation"] = None
     for c, p in zip(tested, proj[1:]):
@@ -369,7 +379,7 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
         frac = effect / F_clean
         c["ablation"] = {"effect": effect, "frac": frac, "disagree": disagree(c["frac"], frac)}
     result.pop("finding", None)
-    result.update(F_clean=F_clean, ablation_top=top, ablation_runs=len(rm), ablation_members_used=len(mem),
+    result.update(F_clean=F_clean, ablation_top=len(tested), ablation_runs=len(rm), ablation_members_used=len(mem),
                   ablation_skipped=[EMBEDDING])
     save(store, eid, finding, result)
     return {"finding": finding.to_dict(), **result}

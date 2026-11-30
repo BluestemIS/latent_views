@@ -1,4 +1,5 @@
-"""HTTP server for latent_views: experiments, the background job, maps, scores, divergence, discovery and labels.
+"""HTTP server for latent_views: experiments, the background job, maps, scores, divergence, discovery, labels and
+finding sources.
 
     uv run python -m latent_views.server [--model unsloth/Qwen3.5-2B] [--host 127.0.0.1] [--port 8810] [--data-dir ./data]
 """
@@ -25,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from llm_common.runtime import DEFAULT_MODEL, MODELS
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from latent_views import sources
 from latent_views.analysis import direction, divergence, label_scores, layer_view, load_view, save_view
 from latent_views.capture import REPLACEMENT, d_model, n_points, token_texts
 from latent_views.dataset import Dataset, DatasetError
@@ -40,6 +42,9 @@ DATASET_CACHE = 8  # opened experiments (token tables) kept in memory, least rec
 DIRECTION_CACHE = 64  # behavior directions (one per experiment and layer, d_model floats each)
 MAX_K = 256
 DISCOVERY_FILE = re.compile(r"^discovery-(token|smooth)-k(\d+)\.json$")
+SOURCES_KEY = re.compile(r"^[A-Za-z0-9-]+$")  # what Finding.key() gives; never a path separator or a dot
+VARIANTS = ("token", "smooth")
+KINDS = ("cluster", "label", "set")
 
 
 COLOR = r"^#[0-9a-fA-F]{6}$"
@@ -77,6 +82,21 @@ class LabelIn(BaseModel):
 class DiscoveryReq(BaseModel):
     variant: str = "token"
     ks: list[int] = [8, 16, 32]
+
+
+class SourcesReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: str
+    layer: int
+    name: str | None = None
+    variant: str | None = None
+    k: int | None = None
+    cluster: int | None = None
+
+
+class AblateReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    top: int = 20
 
 
 LABELS = TypeAdapter(list[LabelIn])
@@ -601,6 +621,91 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         except JobBusy as e:
             raise HTTPException(409, str(e))
         return jobs.status()
+
+    def same_model(ds: Dataset) -> None:
+        """409 unless the experiment and every pooled one were captured with the model this server runs (replays
+        must use the model that wrote the states)."""
+        for sid in ds.sources:
+            model = store.spec(sid).model
+            if model != rt.name:
+                raise HTTPException(409, f"This experiment was captured with {model}; the server runs {rt.name}.")
+
+    def sources_key(key: str) -> str:
+        if not SOURCES_KEY.match(key):
+            raise HTTPException(404, "not run")
+        return key
+
+    @app.post("/api/experiments/{eid}/sources")
+    def run_sources(eid: str, req: SourcesReq):
+        """Resolve the finding; its result if already computed ({"key", "cached": true}), else start the direct
+        contribution job (202 {"key"})."""
+        known(eid)
+        if req.kind not in KINDS:
+            raise HTTPException(400, f"kind is cluster, label or set (got '{req.kind}').")
+        if req.variant is not None and req.variant not in VARIANTS:
+            raise HTTPException(400, f"variant is token or smooth (got '{req.variant}').")
+        ds = dataset(eid)
+        same_model(ds)
+        try:
+            finding, members = sources.resolve(ds, store, eid, req.kind, req.layer, req.name, req.variant, req.k,
+                                               req.cluster)
+        except sources.FindingError as e:
+            raise HTTPException(400, str(e))
+        key = finding.key()
+        if sources.load(store, eid, key) is not None:
+            return {"key": key, "cached": True}
+        try:
+            jobs.start_sources(eid, finding, members, "direct")
+        except JobBusy as e:
+            raise HTTPException(409, str(e))
+        return JSONResponse({"key": key}, status_code=202)
+
+    @app.post("/api/experiments/{eid}/sources/{key}/ablate")
+    def run_ablation(eid: str, key: str, req: AblateReq):
+        """Start mean ablation of the result's top components by direct share (202 {"key"})."""
+        known(eid)
+        if not 1 <= req.top <= sources.ABLATION_MAX_TOP:
+            raise HTTPException(400, f"top must be between 1 and {sources.ABLATION_MAX_TOP} (got {req.top}).")
+        result = sources.load(store, eid, sources_key(key))
+        if (result is None or "cap" not in result or "baseline_cap" not in result
+                or not sources.means_path(store, eid, key).exists()):
+            raise HTTPException(409, "Run direct contribution first.")
+        ds = dataset(eid)
+        same_model(ds)
+        f = sources.Finding.from_dict(result["finding"])
+        try:
+            finding, members = sources.resolve(ds, store, eid, f.kind, f.layer, f.name, f.variant, f.k, f.cluster)
+        except sources.FindingError as e:
+            raise HTTPException(409, f"This result's finding no longer resolves: {e}")
+        if finding.key() != key:
+            what = f"The label '{f.name}'" if f.kind == "label" else "This finding"
+            raise HTTPException(409, f"{what} has changed since this result was computed; run direct contribution "
+                                     f"for it again.")
+        try:
+            jobs.start_sources(eid, finding, members, "ablate", req.top)
+        except JobBusy as e:
+            raise HTTPException(409, str(e))
+        return JSONResponse({"key": key}, status_code=202)
+
+    @app.get("/api/experiments/{eid}/sources/{key}")
+    def get_sources(eid: str, key: str):
+        result = sources.load(store, known(eid), sources_key(key))
+        if result is None:
+            raise HTTPException(404, "not run")
+        return jsonable(result)
+
+    @app.get("/api/experiments/{eid}/sources")
+    def list_sources(eid: str):
+        """[{key, finding, has_ablation}] for every computed result, by key."""
+        out = []
+        for p in sorted(store.cache_dir(known(eid)).glob("sources-*.json")):
+            key = p.name[len("sources-"):-len(".json")]
+            try:
+                doc = json.loads(p.read_text())
+            except (OSError, ValueError):
+                continue
+            out.append({"key": key, "finding": doc.get("finding"), "has_ablation": "F_clean" in doc})
+        return out
 
     @app.get("/api/experiments/{eid}/labels")
     def get_labels(eid: str):
