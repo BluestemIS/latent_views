@@ -56,6 +56,8 @@
         title="Where the two sets' states differ most: by layer and generated position">Divergence</button>
       <button id="tab-discovery" type="button" role="tab" aria-selected="false" aria-controls="pane-discovery" tabindex="-1"
         title="Stable clusters of states at each layer, followed through depth">Discovery</button>
+      <button id="tab-sources" type="button" role="tab" aria-selected="false" aria-controls="pane-sources" tabindex="-1"
+        title="Which heads and MLPs write a finding: direct contribution, and ablation on demand" hidden>Sources</button>
     </div>
     <div id="pane-map" class="pane" role="tabpanel" aria-labelledby="tab-map">
       <div id="map">
@@ -120,6 +122,37 @@
               again to update it.</p>
             <ul id="clusters" class="plain"></ul>
           </div>
+        </div>
+      </div>
+    </div>
+    <div id="pane-sources" class="pane panel" role="tabpanel" aria-labelledby="tab-sources" hidden>
+      <div id="sources">
+        <details id="src-saved-box" hidden>
+          <summary class="small">Results computed in this experiment <span id="src-saved-n" class="muted"></span></summary>
+          <ul id="src-saved" class="plain"></ul>
+        </details>
+        <p id="src-status" class="small" aria-live="polite"></p>
+        <div id="src-body" hidden>
+          <div id="src-head"></div>
+          <div class="src-depth-box">
+            <h4>Where along depth it is written</h4>
+            <svg id="src-depth" role="img" aria-label="Direct share per layer: attention and MLP"></svg>
+            <p class="small muted src-key">
+              <span class="key"><i class="sw src-attn"></i>attention</span>
+              <span class="key"><i class="sw src-mlp"></i>MLP</span>
+              Bars: share of the finding; right of the line adds to it, left takes away. Bottom row: the embedding.</p>
+          </div>
+          <div class="src-ablate-row">
+            <label class="small">Components <input id="src-top" type="number" min="1" max="60" step="1" value="20"></label>
+            <button id="src-ablate" type="button">Test the top 20 by ablation</button>
+            <span id="src-ablate-note" class="note small" aria-live="polite"></span>
+          </div>
+          <h4 id="src-list-head">Components, by size of direct share</h4>
+          <ul id="src-list" class="plain"></ul>
+          <button id="src-all" type="button" class="link" hidden></button>
+          <p class="src-note small"><b>Direct contribution misses indirect effects; ablation counts them.</b>
+            Direct share: what a component writes along the finding's direction, against the average token. Ablation:
+            how much of the finding disappears when the component is replaced by its mean.</p>
         </div>
       </div>
     </div>

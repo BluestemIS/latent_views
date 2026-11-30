@@ -4,6 +4,7 @@ import { createMap } from './map.js';
 import { renderRun } from './text.js';
 import { createForm, fmtBytes } from './form.js';
 import { createTabs } from './tabs.js';
+import { createSources } from './sources.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => {
@@ -212,6 +213,7 @@ async function openExperiment(eid) {
   renderText();
   map.highlight([]);
   map.reset();
+  sources.experimentOpened(); // first: it hides the Sources tab until it knows this experiment has results
   tabs.experimentOpened();
   if (detail.meta.status !== 'done') {
     const why = detail.meta.error ? ` (${detail.meta.error})` : '';
@@ -416,11 +418,13 @@ function scoreEntries(sc) {
   const names = (S.detail.sets || []).map((s) => s.name);
   if (names.length === 2 && sc[names[0]]) {
     const rest = Object.keys(sc).filter((k) => !names.includes(k));
-    return [[`${names[0]} vs ${names[1]}`, sc[names[0]], setColor(0)], ...rest.map((k) => [k, sc[k], null])];
+    // the pair's finding is the condition, set 0 (the control's is its mirror image)
+    return [[`${names[0]} vs ${names[1]}`, sc[names[0]], setColor(0), names[0]],
+      ...rest.map((k) => [k, sc[k], null, null])];
   }
   return Object.entries(sc).map(([k, s]) => {
     const i = names.indexOf(k);
-    return [k, s, i >= 0 ? setColor(i) : null];
+    return [k, s, i >= 0 ? setColor(i) : null, i >= 0 ? k : null];
   });
 }
 
@@ -440,11 +444,13 @@ function setReadoutChoice(open) {
   renderReadout();
 }
 
-function scoreLine(name, s, color) {
+// set: the set this row is a finding of ("What produces this?"), or null for a label's row
+function scoreLine(name, s, color, set = null) {
   const li = el('li');
   const i = el('i', 'sw');
   i.style.background = color ?? 'transparent';
   li.append(i, el('span', 'ro-name', `${name}: `), el('span', s.acc == null ? 'muted' : null, fmtScore(s)));
+  if (set != null) li.append(' ', sources.button({ kind: 'set', name: set }, 'link'));
   return li;
 }
 
@@ -482,7 +488,7 @@ function renderReadout() {
   } else {
     const ul = el('ul');
     if (open) {
-      for (const [name, s, color] of entries) ul.appendChild(scoreLine(name, s, color));
+      for (const e of entries) ul.appendChild(scoreLine(...e));
     } else {
       // folded: the best scored entry (the map's honesty needs a number on screen), then how many are hidden
       const scored = entries.filter(([, s]) => s.acc != null);
@@ -495,6 +501,9 @@ function renderReadout() {
       if (entries.length > 1) ul.appendChild(el('li', 'muted', `+ ${entries.length - 1} more`));
     }
     sep.appendChild(ul);
+    if (S.layer === 0 && entries.some((e) => e[3] != null)) {
+      sep.appendChild(el('div', 'small muted', 'At layer 0 the only component is the embedding.'));
+    }
   }
   if (v?.labels_pending && S.labels.length) {
     const note = el('div', 'small muted ro-pending', 'hand labels: scored when the running job finishes');
@@ -664,7 +673,7 @@ function renderLabels() {
     });
     const del = confirmButton('delete', 'confirm',
       () => saveLabels(S.labels.filter((l) => l !== lab)).then((ok) => { if (!ok) renderLabels(); }), 'link');
-    li.append(cb, sw, name, count, rename, del);
+    li.append(cb, sw, name, count, rename, del, sources.button({ kind: 'label', name: lab.name }, 'link'));
     ul.appendChild(li);
   }
 }
@@ -1005,6 +1014,7 @@ async function pollOnce() {
   }
   form.jobChanged(busy);
   tabs.jobStatus(s);
+  sources.jobStatus(s);
   if (!busy && (wasBusy || S.pending)) {
     wasBusy = false;
     await loadExperiments().catch(() => {});
@@ -1036,8 +1046,14 @@ const tabs = createTabs({
   S, api, el, svg, css, hexRgb, layerName, setName, setColor, promptText, sampleNo, runTokens, runOfTokenRow,
   spansOfRows,
   openLabelDialog, selectRun, draw, renderControls, setMarked, pollJob,
+  sourcesButton: (body, cls) => sources.button(body, cls),
+  sourcesShown: () => sources.shown(),
   setLayer: (k) => setLayer(k),
   showMap: () => map.resize(),
+});
+const sources = createSources({
+  S, api, el, svg, layerName, setName, promptText, runOfTokenRow, pollJob,
+  show: (name) => tabs.show(name),
 });
 const form = createForm({
   api,
@@ -1068,6 +1084,7 @@ function setLayer(k) {
   $('#layer-name').textContent = `${layerName(k)} / ${nPoints() - 1}`;
   drawCurve();
   tabs.layerChanged();
+  sources.layerChanged();
   if (!S.detail || S.detail.meta.status !== 'done') return;
   loadView();
   clearTimeout(textTimer);

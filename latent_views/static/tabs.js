@@ -1,4 +1,5 @@
-// The tabs over the center area: Map, Divergence (2 sets) and Discovery, and the clusters behind "color by: cluster".
+// The tabs over the center area: Map, Divergence (2 sets), Discovery and Sources (its pane is sources.js), and the
+// clusters behind "color by: cluster".
 // Model and user text is set with textContent only.
 //
 // createTabs(ctx) -> {show(name), experimentOpened(), layerChanged(), labelsChanged(), jobStatus(status),
@@ -40,7 +41,7 @@ export function createTabs(ctx) {
 
   // ---- tabs ----------------------------------------------------------------------------------------------------
 
-  const NAMES = ['map', 'divergence', 'discovery'];
+  const NAMES = ['map', 'divergence', 'discovery', 'sources'];
   for (const n of NAMES) $(`#tab-${n}`).addEventListener('click', () => show(n));
   $('#tabs').addEventListener('keydown', (e) => { // arrow keys move between the visible tabs
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
@@ -64,6 +65,7 @@ export function createTabs(ctx) {
     if (name === 'map') ctx.showMap();
     if (name === 'divergence') loadDivergence();
     if (name === 'discovery') loadDiscovery();
+    if (name === 'sources') ctx.sourcesShown();
   }
 
   const done = () => S.detail?.meta?.status === 'done';
@@ -645,6 +647,7 @@ export function createTabs(ctx) {
       'tokens'));
     const anyLabels = S.labels.length || all.some((c) => Object.keys(c.labels || {}).length);
     $('#labels-stale').hidden = !anyLabels;
+    if (layer === 0 && stable.length) head.append(el('span', 'muted', ' · At layer 0 the only component is the embedding.'));
     if (!stable.length) {
       list.appendChild(el('li', 'muted small empty', `No stable clusters at ${layerName(layer)}: none was found ` +
         'again with other seeds and in both halves of the runs. Try another layer (a column above) or k.'));
@@ -732,7 +735,8 @@ export function createTabs(ctx) {
     const labelHex = LABEL_HEX[Math.min(clusterSlot(doc, layer, c.id), N_COLORS)];
     save.addEventListener('click', () => saveAsLabel(layer, c, labelHex));
     const err = el('span', 'note small');
-    acts.append(showBtn, save, err);
+    acts.append(showBtn, save,
+      ctx.sourcesButton({ kind: 'cluster', variant: S.disc.variant, k: S.disc.k, layer, cluster: c.id }), err);
     li.appendChild(acts);
     li._err = err;
     return li;

@@ -918,3 +918,136 @@ def test_whitespace_tokens_visible(browser, app_with_discovery):
         assert item.locator(".chip .tok").all_text_contents() == ["␣", "↵↵", "⇥", " cat"]
         assert item.locator(".passage").first.locator(".toks span").all_text_contents()[:3] == ["␣", "↵", " dog"]
     check(browser, app, act)
+
+
+# ---- finding sources -------------------------------------------------------------------------------------------------
+
+def fake_sources_result(L=3, heads=16):
+    """A direct-contribution result for a finding at layer L (decoder layers 0..L-1, `heads` heads each, linear and
+    full alternating): the embedding, every head and MLP, sorted by |share|, summing to F."""
+    from latent_views import sources
+    F = 2.0
+    comps = [{"key": sources.EMBEDDING, "kind": "embedding", "layer": -1, "share": 0.1}]
+    for l in range(L):
+        kind = "linear" if l % 2 == 0 else "full"
+        comps += [{"key": f"L{l}.H{h}", "kind": kind, "layer": l, "share": 0.01 * (h + 1) * (1 if h % 3 else -1)}
+                  for h in range(heads)]
+        comps.append({"key": f"L{l}.MLP", "kind": "mlp", "layer": l, "share": 0.05 * (l + 1)})
+    big = {"L2.H0": 0.9, "L1.MLP": 0.4}  # the top two
+    for c in comps:
+        c["share"] = big.get(c["key"], c["share"])
+    rest = F - sum(c["share"] for c in comps)
+    comps[0]["share"] += rest  # the embedding takes the remainder, so the shares sum to F exactly
+    for c in comps:
+        c.update(frac=c["share"] / F, atlas="name mover" if c["key"] == "L2.H0" else None, ablation=None)
+    comps.sort(key=lambda c: -abs(c["share"]))
+    by_layer = [{"layer": l, "attn": sum(c["share"] for c in comps if c["layer"] == l and c["kind"] != "mlp"),
+                 "mlp": sum(c["share"] for c in comps if c["layer"] == l and c["kind"] == "mlp")} for l in range(L)]
+    return {"layer": L, "F": F, "F_all": F, "cap": 200, "baseline_cap": 100, "runs_used": 16, "runs_total": 16,
+            "runs_members": 8, "runs_baseline": 16, "sampled": False, "members_used": 48, "generated_used": 96,
+            "sum_shares": F * 1.004, "rounding": 0.004, "components": comps, "by_layer": by_layer}
+
+
+@pytest.fixture
+def app_with_sources(synthetic_store, monkeypatch):
+    """synthetic_store with a direct result for set A at layer 3 (and its means file), a result for a hand label that
+    was edited since (stale), and sources.ablate replaced by a fake that tests the top `top` (the second disagrees)."""
+    import numpy as np
+    from latent_views import sources
+    from latent_views.dataset import Dataset
+    store, eid, _ = synthetic_store
+    ds = Dataset.open(store, eid)
+    finding, _ = sources.resolve(ds, store, eid, "set", 3, "A")
+    store.save_labels(eid, [{"name": "lab", "color": "#2a78d6", "spans": [[0, 3, 5]]}])
+    old, _ = sources.resolve(Dataset.open(store, eid), store, eid, "label", 2, "lab")
+    sources.save(store, eid, old, fake_sources_result(L=2))
+    store.save_labels(eid, [{"name": "lab", "color": "#2a78d6", "spans": [[0, 3, 6]]}])  # edited: the result is stale
+
+    def reset():
+        sources.save(store, eid, finding, fake_sources_result())
+        np.savez(sources.means_path(store, eid, finding.key()), x=np.zeros(1))
+
+    def ablate(rt, ds, store, eid, finding, members, top=20, progress=lambda d, t: None, **kw):
+        time.sleep(0.5)
+        r = sources.load(store, eid, finding.key())
+        r.pop("finding")
+        tested = [c for c in r["components"] if c["kind"] != "embedding"][:top]
+        for i, c in enumerate(tested):
+            frac = c["frac"] * (0.2 if i == 1 else 0.95)
+            c["ablation"] = {"effect": frac * 1.9, "frac": frac, "disagree": i == 1}
+        r.update(F_clean=1.9, ablation_top=len(tested), ablation_runs=8, ablation_members_used=48,
+                 ablation_skipped=[sources.EMBEDDING])
+        progress(1, 1)
+        sources.save(store, eid, finding, r)
+    monkeypatch.setattr(sources, "ablate", ablate)
+    return server.make_app(stub_rt(), store), store, eid, finding, reset
+
+
+def test_sources_tab(browser, app_with_sources):
+    app, store, eid, finding, reset = app_with_sources
+    n_comps = len(fake_sources_result()["components"])
+    assert n_comps > 40
+
+    def act(pg, url, w):
+        reset()
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.wait_for_selector("#tab-sources", state="visible")  # results exist for this experiment
+        pg.fill("#layer", "0")
+        pg.dispatch_event("#layer", "input")
+        view_shown(pg)
+        pg.wait_for_selector("#readout button.src-open", state="attached")  # once the scores are in
+        btn = pg.locator("#readout button.src-open")
+        assert btn.count() >= 1 and btn.first.is_hidden()  # layer 0: only the embedding, so no button
+        assert "At layer 0 the only component is the embedding." == btn.first.get_attribute("title")
+        pg.fill("#layer", "3")
+        pg.dispatch_event("#layer", "input")
+        view_shown(pg)
+        pg.locator("#readout button.src-open", has_text="What produces this?").first.click()
+        tab_active(pg, "sources")
+        pg.wait_for_selector("#src-list li")
+        head = pg.inner_text("#src-head")
+        assert "set A" in head and "L3" in head and "2.00" in head
+        assert "accounts for 100% of the finding (rounding 0.4%)" in head
+        assert "16 runs" in head
+        assert pg.locator("#src-list li").count() == min(40, n_comps)
+        first = pg.locator("#src-list li").first
+        assert "L2.H0" in first.inner_text() and "name mover" in first.inner_text() and "45%" in first.inner_text()
+        assert "not tested" in first.inner_text()
+        assert pg.locator("#src-depth g.depth-layer").count() == 3  # decoder layers 0..2
+        assert pg.is_visible("text=Direct contribution misses indirect effects; ablation counts them.")
+        pg.click("#src-all")
+        assert pg.locator("#src-list li").count() == n_comps
+        first.locator("button:has-text('Look closer in llm_tools')").click()
+        pg.wait_for_function("document.querySelector('#src-list li .src-copied')?.textContent.includes('L2.H0')")
+        copied = first.locator(".src-copied").inner_text()
+        assert "L2.H0 — DeltaNet memory (port 8793): question" in copied, copied  # layer 2 is linear
+        # ablation: a job, followed by the page, then both bars and the disagreement mark
+        pg.fill("#src-top", "5")
+        assert "top 5" in pg.inner_text("#src-ablate")
+        pg.click("#src-ablate")
+        pg.wait_for_selector("#src-list li .src-flag", timeout=10000)
+        assert pg.locator("#src-list li .src-flag").count() == 1
+        assert pg.locator("#src-list li .src-abl.tested").count() == 5
+        assert "not tested" in pg.locator("#src-list li").nth(6).inner_text()
+        assert "8 member runs" in pg.inner_text("#src-head")
+        # the saved results: the stale label result is greyed with its sentence
+        pg.click("#src-saved-box summary")  # folded while a result is shown
+        stale = pg.locator("#src-saved li.stale")
+        assert stale.count() == 1 and "the finding has changed since; run it again" in stale.inner_text()
+        pg.click("#tab-map")
+        tab_active(pg, "map")
+    check(browser, app, act)
+
+
+def test_sources_tab_hidden_without_results(browser, app):
+    app, store, eid = app
+
+    def act(pg, url, w):
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.wait_for_timeout(300)
+        assert pg.is_hidden("#tab-sources")
+    check(browser, app, act)
