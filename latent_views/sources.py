@@ -1,19 +1,25 @@
 """Findings (a stable discovery cluster, a hand label or a set, at one layer): their member rows, direction and size,
-cache keys, run selection, and save/load of results. CPU only; later tasks compute which components produce them."""
+cache keys, run selection, and save/load of results; and the direct contribution of the embedding and of every head and
+MLP before the finding's layer to its size (one teacher-forced replay per stored run, on the GPU)."""
 from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Literal
 
 import numpy as np
+import torch
+from llm_common.atlas import atlas_labels
+from llm_common.nodes import Node, all_nodes, forward, head_acts, node_kind
 
 from latent_views.analysis import _write_atomic
 from latent_views.dataset import Dataset
 from latent_views.store import Store, _slug
 
-__all__ = ["Finding", "FindingError", "resolve", "spans_hash", "finding_size", "select_runs", "run_ids", "save", "load"]
+__all__ = ["Finding", "FindingError", "resolve", "spans_hash", "finding_size", "select_runs", "run_ids", "save", "load",
+           "direct", "means_path", "component_means"]
 
 
 class FindingError(Exception):
@@ -143,3 +149,110 @@ def save(store: Store, eid: str, finding: Finding, result: dict) -> None:
 def load(store: Store, eid: str, key: str) -> dict | None:
     p = _path(store, eid, key)
     return json.loads(p.read_text()) if p.exists() else None
+
+
+EMBEDDING = "embed"  # the embedding's component key
+
+
+def means_path(store: Store, eid: str, key: str):
+    return store.cache_dir(eid) / f"sources-{key}-means.npz"
+
+
+def component_means(store: Store, eid: str, key: str) -> dict[str, np.ndarray] | None:
+    """Node key -> the node's mean activation over the generated tokens of the direct pass's runs (None before it ran)."""
+    p = means_path(store, eid, key)
+    if not p.exists():
+        return None
+    with np.load(p) as z:
+        return {k: z[k] for k in z.files}
+
+
+def _head_vectors(rt, u: np.ndarray, L: int) -> tuple[list[Node], dict[int, torch.Tensor], torch.Tensor]:
+    """The nodes of decoder layers < L, per layer the heads' read-out vectors W_O[:, slice]^T u as [n_heads, width]
+    (so a head's write along u is x . v), and u as a float32 tensor on the model's device."""
+    u_t = torch.tensor(u, dtype=torch.float32, device=rt.dev)
+    nodes = [n for n in all_nodes(rt) if n.layer < L]
+    V = {l: (rt.o_proj(l).weight.float().T @ u_t).view(rt.n_heads(l), rt.head_width(l)) for l in range(L)}
+    return nodes, V, u_t
+
+
+def _project(rt, cap, nodes: list[Node], V: dict[int, torch.Tensor], u_t: torch.Tensor) -> torch.Tensor:
+    """[T, len(nodes)] float32: each node's write to the residual stream along u, per position, in `nodes` order.
+    An o_proj bias (none in Qwen3 or Qwen3.5) would add the same write at every position, which cancels in a share."""
+    acts = head_acts(rt, cap)
+    cols, l_done = [], set()
+    for n in nodes:
+        if n.kind == "mlp":
+            cols.append((acts[n].float() @ u_t)[:, None])
+        elif n.layer not in l_done:  # all heads of a layer at once
+            l_done.add(n.layer)
+            x = torch.stack([acts[Node(n.layer, "head", h)] for h in range(rt.n_heads(n.layer))], 1).float()
+            cols.append((x * V[n.layer]).sum(-1))  # [T, n_heads]
+    return torch.cat(cols, 1)
+
+
+def direct(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: np.ndarray, cap: int = 200,
+           progress: Callable[[int, int], None] = lambda done, total: None) -> dict:
+    """Each component's share of F: its mean write along u over the members minus over all generated tokens, over the
+    runs used (select_runs). The shares sum to F computed from the stored states over the same rows, which is the F
+    reported (the whole finding's is F_all). Also writes each counted node's mean activation over the generated tokens
+    of the runs used to means_path (the ablation baseline)."""
+    L = finding.layer
+    u, F_all = finding_size(ds, store, members, L)
+    t, gen_all = ds.tokens, ds.generated()
+    runs = select_runs(ds, members, cap)
+    runs_total = len(np.unique(t.run[gen_all]))
+    is_member = np.zeros(len(t), bool)
+    is_member[np.asarray(members)] = True
+    nodes, V, u_t = _head_vectors(rt, u, L)
+    C = len(nodes)
+    mem_sum = torch.zeros(C, dtype=torch.float64, device=rt.dev)
+    gen_sum = torch.zeros(C, dtype=torch.float64, device=rt.dev)
+    act_sum = {n: None for n in nodes}
+    used_mem, used_gen = [], []
+    with rt.lock, torch.inference_mode():
+        for i, run in enumerate(runs):
+            rows = np.flatnonzero(t.run == run)
+            rows = rows[np.argsort(t.pos[rows], kind="stable")]
+            ids = run_ids(ds, store, int(run))
+            g, m = gen_all[rows], is_member[rows]
+            used_mem.append(rows[m])
+            used_gen.append(rows[g])
+            c = forward(rt, ids, keep=True, positions=[len(ids) - 1])
+            proj = _project(rt, c, nodes, V, u_t)
+            gm, mm = torch.from_numpy(g).to(rt.dev), torch.from_numpy(m).to(rt.dev)
+            gen_sum += proj[gm].double().sum(0)
+            mem_sum += proj[mm].double().sum(0)
+            for n, x in head_acts(rt, c).items():
+                if n.layer < L:
+                    s = x[gm].double().sum(0)
+                    act_sum[n] = s if act_sum[n] is None else act_sum[n] + s
+            del c, proj
+            progress(i + 1, len(runs))
+    used_mem, used_gen = np.concatenate(used_mem), np.concatenate(used_gen)
+    n_mem, n_gen = len(used_mem), len(used_gen)
+    node_shares = (mem_sum / n_mem - gen_sum / n_gen).cpu().numpy()
+
+    def centered(k: int) -> float:  # members' mean minus all generated tokens' mean, along u, at stored point k
+        h = ds.layer(k)
+        return float(h[used_mem].mean(0, dtype=np.float64) @ u - h[used_gen].mean(0, dtype=np.float64) @ u)
+
+    emb, F = centered(0), centered(L)
+    atlas = atlas_labels(rt)
+    comps = [{"key": EMBEDDING, "kind": "embedding", "layer": -1, "share": emb}]
+    comps += [{"key": n.key(), "kind": node_kind(rt, n), "layer": n.layer, "share": float(s)}
+              for n, s in zip(nodes, node_shares)]
+    for c in comps:
+        c.update(frac=c["share"] / F, atlas=atlas.get(c["key"]) or None, ablation=None)
+    total = float(sum(c["share"] for c in comps))
+    by_layer = [{"layer": l, "attn": float(sum(c["share"] for c in comps if c["layer"] == l and c["kind"] != "mlp")),
+                 "mlp": float(sum(c["share"] for c in comps if c["layer"] == l and c["kind"] == "mlp"))}
+                for l in range(L)]
+    comps.sort(key=lambda c: -abs(c["share"]))
+
+    means = {n.key(): (s / n_gen).float().cpu().numpy() for n, s in act_sum.items()}
+    _write_atomic(means_path(store, eid, finding.key()), lambda f: np.savez(f, **means))
+    return {"finding": finding.to_dict(), "layer": L, "F": F, "F_all": F_all, "runs_used": len(runs),
+            "runs_total": runs_total, "sampled": len(runs) < runs_total, "members_used": n_mem,
+            "generated_used": n_gen, "sum_shares": total, "rounding": abs(total - F) / abs(F),
+            "components": comps, "by_layer": by_layer}
