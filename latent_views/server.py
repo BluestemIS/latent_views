@@ -550,6 +550,12 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             coords, center, scale = layout
             if len(coords) != len(rows):
                 raise HTTPException(409, "The UMAP layout does not match this view's points; compute it again.")
+            xyz = np.asarray(coords, np.float64).reshape(-1, 3)
+            point_set = np.array([x.name for x in ds.sets], dtype=object)[np.asarray(sets)]
+            for name, r in (doc["regions"] or {}).items():  # centroids of the points as laid out here
+                members = point_set == name
+                if members.any():
+                    r["centroid"] = xyz[members].mean(0).tolist()
             doc.update(coords=float32_list(np.asarray(coords).reshape(-1)), center=center, scale=scale, projection="umap")
         return Response(json.dumps(doc, allow_nan=False), media_type="application/json")
 

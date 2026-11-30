@@ -205,6 +205,7 @@ async function openExperiment(eid) {
     labels: [], labelsOff: new Set(), hidden: new Set(), mode: detail.spec.type === 'atlas' ? 'run' : 'token',
     marked: [], markedWhat: '' });
   S.runById = new Map(detail.runs.map((r) => [r.run, r]));
+  umapErr = '';
   S.projection = wantUmap && umapUsable() ? 'umap' : 'pca';
   S.sampleNo = numberSamples(detail.runs);
   S.runStarts = detail.runs.map((r) => [r.first_row, r.run]).sort((a, b) => a[0] - b[0]);
@@ -641,6 +642,8 @@ function renderUmap() {
   btn.setAttribute('aria-pressed', String(on));
   btn.disabled = !usable;
   btn.title = usable ? 'UMAP: neighbours are real' : UMAP_INSTALL;
+  $('#dim-2').title = on ? 'UMAP 1 × UMAP 2: pan and zoom' : 'PC1 × PC2: pan and zoom';
+  $('#dim-3').title = on ? 'UMAP 1–3: drag to rotate' : 'PC1–3: drag to rotate';
   const done = S.detail?.meta.status === 'done';
   const missing = on && done && !S.detail.umap?.[S.mode];
   const few = missing && modePoints() < UMAP_MIN;
@@ -680,19 +683,25 @@ $('#umap-compute').addEventListener('click', async () => {
   }
 });
 
-// a UMAP layout job ended: the experiment now shown has its layouts
-async function umapJobEnded(eid) {
-  S.umapJob = null;
-  umapSeen = false;
-  umapIdle = 0;
-  if (eid === S.eid) {
-    try {
-      const detail = await api(`api/experiments/${encodeURIComponent(eid)}`);
-      if (eid === S.eid) { S.detail.umap = detail.umap; for (const k of [...views.keys()]) if (k.includes(':umap:')) views.delete(k); }
-    } catch { /* the next poll tries again */ }
+// a job on the experiment shown ended: it may have made its UMAP layouts (after a capture, a replay or the button)
+async function jobEndedOn(eid, error) {
+  if (S.umapJob === eid) {
+    S.umapJob = null;
+    umapSeen = false;
+    umapIdle = 0;
+    if (error) umapErr = `UMAP failed: ${error}`;
   }
-  renderUmap();
-  if (eid === S.eid && S.detail?.meta.status === 'done') loadView();
+  if (eid !== S.eid) { renderUmap(); return; }
+  try {
+    const detail = await api(`api/experiments/${encodeURIComponent(eid)}`);
+    if (eid === S.eid) {
+      const had = JSON.stringify(S.detail.umap);
+      S.detail.umap = detail.umap;
+      for (const k of [...views.keys()]) if (k.includes(':umap:')) views.delete(k);
+      renderUmap();
+      if (JSON.stringify(detail.umap) !== had && S.detail.meta.status === 'done') loadView();
+    }
+  } catch { renderUmap(); }
 }
 
 // ---- left panel -------------------------------------------------------------------------------------------------
@@ -1154,12 +1163,14 @@ async function pollOnce() {
     bar.hidden = true;
   }
   const busy = Boolean(s.stage);
+  const ranOn = jobEid; // the experiment the job running at the last poll was on
   jobBusy = busy;
   renderReplay();
   renderUmap();
   if (S.umapJob && busy) { umapSeen = true; umapIdle = 0; }
   // ended: seen running and now idle (or idle for 3 polls: it failed before the first poll saw it)
-  else if (S.umapJob && !busy && (umapSeen || ++umapIdle >= 3)) await umapJobEnded(S.umapJob);
+  if (S.umapJob && !busy && (umapSeen || ++umapIdle >= 3)) await jobEndedOn(S.umapJob, s.error);
+  else if (!busy && wasBusy && ranOn === S.eid) await jobEndedOn(S.eid, null);
   if ((busy ? s.eid : null) !== jobEid) {
     jobEid = busy ? s.eid : null;
     if ($('#exp-dialog').open) renderExpRows();

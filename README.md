@@ -122,7 +122,7 @@ For an older experiment, choose UMAP and press **Compute UMAP layout** (a job wi
 16 points (a handful of runs in run mode, say) has no layout and says "too few points for UMAP".
 
 **Positions carry over from layer to layer.** Each layer is fitted starting from the previous layer's layout, then
-rotated and scaled onto it (Procrustes), and one center and scale cover every layer, so a point that does not move in
+rotated onto it (Procrustes, no scale) and rescaled to layer 0's spread, so no layer shrinks or swells, and one center and scale cover every layer, so a point that does not move in
 the model does not move on the map. Fitted independently, layers do not line up: on the measured experiment the
 previous layer's positions explained R² 0.21 of the next layer's, against 0.95 when chained. Moving the layer slider
 glides the points from their old positions to the new ones (about 300 ms; PCA glides too; none with the browser's

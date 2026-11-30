@@ -1,19 +1,48 @@
 import json
 
 import numpy as np
+import pytest
 
 from latent_views import umap_layout as ul
 from latent_views.dataset import Dataset
 
 
-def test_procrustes_recovers_rotation_scale_translation():
+def test_procrustes_recovers_rotation_and_translation():
     rng = np.random.default_rng(0)
     A = rng.normal(size=(200, 3))
     R, _ = np.linalg.qr(rng.normal(size=(3, 3)))
     R[:, 0] *= -1 if np.linalg.det(R) > 0 else 1  # make it a reflection
     assert np.linalg.det(R) < 0
-    B = 2.5 * A @ R + np.array([1.0, -2.0, 3.0])
+    B = A @ R + np.array([1.0, -2.0, 3.0])
     np.testing.assert_allclose(ul.procrustes(A, B), A, atol=1e-5)
+    # the scale is left alone: a scaled copy comes back with its own spread
+    np.testing.assert_allclose(ul.rms_spread(ul.procrustes(A, 2.5 * B)), 2.5 * ul.rms_spread(A), rtol=1e-5)
+
+
+def test_rescale_and_zero_spread():
+    rng = np.random.default_rng(0)
+    Y = rng.normal(size=(50, 3)) + 4
+    Z = ul.rescale(Y, 3.0)
+    assert ul.rms_spread(Z) == pytest.approx(3.0, rel=1e-5)
+    np.testing.assert_allclose(Z.mean(0), Y.mean(0), atol=1e-5)
+    same = np.ones((5, 3), np.float32)
+    np.testing.assert_array_equal(ul.rescale(same, 2.0), same)  # no spread: untouched, no division by zero
+
+
+def test_chain_keeps_spread(make_experiment, tmp_path):
+    from latent_views.store import Store
+    rng = np.random.default_rng(3)
+    store = Store(tmp_path / "d")
+    eid, _ = make_experiment(store, n_points=10)
+    ds = Dataset.open(store, eid)
+
+    def noisy(X, init):  # a different draw each layer, spread constant but alignment imperfect
+        Y = rng.normal(size=(len(X), 3)) * 3
+        return Y.astype(np.float32)
+    ul.compute_layouts(ds, store, eid, fit=noisy)
+    for mode in ("token", "run"):
+        spreads = [ul.rms_spread(ul.load_layout(store, eid, mode, k)[0]) for k in range(10)]
+        assert all(abs(s / spreads[0] - 1) < 0.05 for s in spreads), spreads
 
 
 def _recording_fit(calls):
@@ -81,10 +110,13 @@ def test_json_center_scale_shared(synthetic_store):
     assert np.linalg.norm(allp - np.array(meta["center"]), axis=1).max() <= meta["scale"] * (1 + 1e-5)
 
 
-def test_available_does_not_import_cuml():
+def test_available_does_not_import_cuml(monkeypatch):
+    import importlib
     import sys
+    monkeypatch.undo()  # the autouse stub would be tested otherwise
+    real = importlib.reload(ul).available
     before = "cuml" in sys.modules
-    ul.available()
+    real()
     assert ("cuml" in sys.modules) == before
 
 

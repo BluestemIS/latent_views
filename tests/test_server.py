@@ -1341,3 +1341,22 @@ def test_info_reports_umap(client, monkeypatch):
     assert client.get("/api/info").json()["umap"] is True
     monkeypatch.setattr(umap_layout, "available", lambda: False)
     assert client.get("/api/info").json()["umap"] is False
+
+
+def test_view_umap_regions_centroids_from_layout(tmp_path, make_experiment, fake_umap):
+    from latent_views.dataset import Dataset
+    store = Store(tmp_path / "d")
+    sets = {n: [f"{n} {i}" for i in range(4)] for n in ("animals", "cities", "foods", "tools", "numbers")}
+    atlas, _ = make_experiment(store, name="atlas", type="atlas", samples=1, sets=sets)
+    fake_umap.compute_layouts(Dataset.open(store, atlas), store, atlas)
+    client = TestClient(server.make_app(stub_rt(), store))
+    for mode in ("token", "run"):
+        pca = client.get(f"/api/experiments/{atlas}/view", params={"layer": 2, "mode": mode}).json()
+        u = client.get(f"/api/experiments/{atlas}/view",
+                       params={"layer": 2, "mode": mode, "projection": "umap"}).json()
+        xyz, names = np.asarray(u["coords"]).reshape(-1, 3), np.array([list(sets)[i] for i in u["sets"]])
+        assert set(u["regions"]) == set(sets)
+        for name, r in u["regions"].items():
+            assert r["centroid"] == pytest.approx(xyz[names == name].mean(0), abs=1e-4)
+            assert r["centroid"] != pytest.approx(pca["regions"][name]["centroid"])
+            assert r["others"] == pca["regions"][name]["others"] and r["spread"] == pca["regions"][name]["spread"]

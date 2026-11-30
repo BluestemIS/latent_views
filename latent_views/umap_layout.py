@@ -3,7 +3,8 @@
 Per mode (token, run), over the same points as the PCA view (analysis._points): the layer's states are normalized and
 reduced to 50 dimensions (as discovery does), then laid out with UMAP. Layer 0 starts from the spectral layout; layer
 k starts from layer k-1's final (aligned) layout, and each result is aligned onto the previous layer by a Procrustes
-fit (rotation or reflection, one scale, one shift). One center and scale cover all layers, so the camera does not
+fit (rotation or reflection, one shift; no scale, which would compound down the chain) and then rescaled to layer 0's
+RMS spread about its centroid, so every layer fills the view alike. One center and scale cover all layers, so the camera does not
 re-fit per layer. Files: cache/umap-{mode}-L{k}.npy (float32 [n, 3]) and cache/umap-{mode}.json, written last.
 
 cuML (the optional extra "umap") is imported only inside functions: importing it starts CUDA.
@@ -36,16 +37,28 @@ def available() -> bool:
 
 
 def procrustes(prev: np.ndarray, cur: np.ndarray) -> np.ndarray:
-    """cur rotated or reflected, scaled uniformly and shifted onto prev (least squares)."""
+    """cur rotated or reflected and shifted onto prev (least squares; the scale is left alone)."""
     prev, cur = np.asarray(prev, np.float64), np.asarray(cur, np.float64)
     mp, mc = prev.mean(0), cur.mean(0)
     A, B = prev - mp, cur - mc
-    denom = (B ** 2).sum()
-    if denom == 0:
-        return (cur - mc + mp).astype(np.float32)
-    U, S, Vt = np.linalg.svd(B.T @ A)
-    R = U @ Vt
-    return ((B @ R) * (S.sum() / denom) + mp).astype(np.float32)
+    U, _, Vt = np.linalg.svd(B.T @ A)
+    return ((B @ (U @ Vt)) + mp).astype(np.float32)
+
+
+def rms_spread(Y: np.ndarray) -> float:
+    """Root mean square distance of the points to their centroid."""
+    Y = np.asarray(Y, np.float64)
+    return float(np.sqrt(((Y - Y.mean(0)) ** 2).sum(1).mean()))
+
+
+def rescale(Y: np.ndarray, spread: float) -> np.ndarray:
+    """Y scaled about its centroid to the given RMS spread (left as it is when it has none)."""
+    cur = rms_spread(Y)
+    if cur == 0 or spread == 0:
+        return np.asarray(Y, np.float32)
+    Y = np.asarray(Y, np.float64)
+    c = Y.mean(0)
+    return ((Y - c) * (spread / cur) + c).astype(np.float32)
 
 
 def _fit(X: np.ndarray, init) -> np.ndarray:
@@ -74,6 +87,13 @@ def _free_gpu_pools() -> None:
     cupy.get_default_pinned_memory_pool().free_all_blocks()
 
 
+def _free_torch_cache() -> None:
+    """Hand reduce's cached GPU blocks back so cuML has the memory (only when something initialised CUDA)."""
+    import torch
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+
+
 def compute_layouts(ds, store, eid: str, progress: Callable[[int, int], None] = lambda d, t: None,
                     fit: Callable[[np.ndarray, object], np.ndarray] | None = None) -> dict[str, bool]:
     """Write the layouts of both modes; {mode: whether one was written} (False below MIN_POINTS points).
@@ -91,6 +111,7 @@ def compute_layouts(ds, store, eid: str, progress: Callable[[int, int], None] = 
     done = 0
     out = {m: False for m, _ in todo}
     prev: dict[str, np.ndarray] = {}
+    spread0: dict[str, float] = {}  # layer 0's RMS spread: every later layer is rescaled to it
     written: dict[str, list[np.ndarray]] = {m: [] for m in modes}
     try:
         for k in range(n_layers):  # layer-outer: each layer is read once for both modes
@@ -98,9 +119,13 @@ def compute_layouts(ds, store, eid: str, progress: Callable[[int, int], None] = 
             for mode in modes:
                 P = _points(ds, X, mode)["P"]
                 p = prev.get(mode)
-                Y = np.asarray(fit(reduce(normalize(P)), "spectral" if p is None else p), np.float32)
+                R = reduce(normalize(P))
+                _free_torch_cache()
+                Y = np.asarray(fit(R, "spectral" if p is None else p), np.float32)
                 if p is not None:
-                    Y = procrustes(p, Y)
+                    Y = rescale(procrustes(p, Y), spread0[mode])
+                else:
+                    spread0[mode] = rms_spread(Y)
                 _write_atomic(_path(store, eid, mode, k), lambda f, Y=Y: np.save(f, Y))
                 prev[mode] = Y
                 written[mode].append(Y)

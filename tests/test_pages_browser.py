@@ -1518,3 +1518,51 @@ def test_umap_too_few_runs(browser, make_experiment, tmp_path, fake_umap):
         umap_shown(pg)
         assert pg.is_hidden("#umap-msg")
     check(browser, app, act)
+
+
+def test_umap_layout_made_elsewhere_appears(browser, synthetic_store, fake_umap, monkeypatch):
+    """A job on the open experiment (started from another tab, say) that makes its layouts refreshes the page."""
+    store, eid, _ = synthetic_store
+    import numpy as np
+
+    def slow(X, init):  # long enough for the page's one-second poll to see the job
+        time.sleep(0.4)
+        return np.asarray(X[:, :3], np.float32)
+    monkeypatch.setattr(fake_umap, "_fit", slow)
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        drop_layouts(store, eid)
+        pg.goto(url)
+        pg.evaluate("localStorage.setItem('lv-projection', 'umap')")
+        pg.reload()
+        pg.wait_for_selector("#umap-compute", state="visible")
+        assert pg.get_attribute("#dim-2", "title").startswith("UMAP 1")
+        pg.evaluate("fetch('api/experiments/' + window.__lv.eid + '/umap', {method: 'POST'})")
+        umap_shown(pg)
+        assert pg.evaluate("Object.values(window.__lv.detail.umap).every(Boolean)")
+        pg.click("#proj-pca")
+        pg.wait_for_function("window.__lv.view && !window.__lv.view.projection")
+        assert pg.get_attribute("#dim-2", "title").startswith("PC1")
+    check(browser, app, act)
+
+
+def test_umap_job_failure_shown(browser, synthetic_store, fake_umap, monkeypatch):
+    store, eid, _ = synthetic_store
+
+    def boom(X, init):
+        raise RuntimeError("out of memory in cuML")
+    monkeypatch.setattr(fake_umap, "_fit", boom)
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        drop_layouts(store, eid)
+        pg.goto(url)
+        pg.evaluate("localStorage.setItem('lv-projection', 'umap')")
+        pg.reload()
+        pg.click("#umap-compute")
+        pg.wait_for_function("document.getElementById('umap-msg').textContent.includes('out of memory in cuML')")
+        assert pg.is_visible("#umap-compute")
+        pg.select_option("#experiment", eid)  # opening an experiment clears the old error
+        pg.wait_for_function("document.getElementById('umap-msg').hidden")
+    check(browser, app, act)
