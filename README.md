@@ -189,7 +189,7 @@ Which findings point the same way? At a layer L ≥ 1 the tab takes every findin
 discovery clusters for the Discovery tab's variant and k, its hand labels, and its sets: only the first when the
 experiment has exactly two, since the second is then roughly the first's mirror image) and compares their directions.
 Optionally "Compare with" adds the findings of a second done experiment on the same model (same layers and state
-size; not one that pools the open experiment or that it pools, since their findings would overlap). Nothing runs on
+size; not one that pools the open experiment, that it pools, or that pools an experiment it pools too, since their findings would overlap). Nothing runs on
 the model: everything comes from the stored states.
 
 - **Direction.** The same as in Sources: the unit vector from the mean of all generated states to the finding's mean
@@ -200,9 +200,11 @@ the model: everything comes from the stored states.
   none. Below 0.5 (or none) the direction is called unreliable: its row and column are faded and it never appears in
   the surprising pairs. A high cosine with an unreliable finding says little.
 - **Surprising pairs.** Pairs where both findings are reliable and their tokens do not overlap (inside one
-  experiment, the shared tokens are under half of the smaller finding; across experiments there is no overlap to
-  test), ranked by the size of the cosine, strongly negative ones included, top 15. Pairs that overlap are
-  similar for a trivial reason.
+  experiment, the shared tokens are under half of the smaller finding, and under half of either finding lies in the
+  hidden second set of a two-set experiment; across experiments there is no overlap to test), ranked by the size of
+  the cosine, strongly negative ones included, top 15. Pairs that overlap are similar for a trivial reason. A set
+  against a set inside one experiment, and two sets with the same name across experiments, are not listed either
+  (they stay in the grid).
 - **Reading a pair.** Click a cell or a pair to see both findings: size, reliability, tag, top tokens and passages,
   and "What produces this?" for the open experiment's findings (open the other experiment for the second one's).
 

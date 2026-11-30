@@ -911,6 +911,27 @@ def test_similarity_other_rules(setup, make_experiment):
     assert r.status_code == 400 and "pool" in r.json()["detail"]
 
 
+def test_similarity_refuses_experiments_sharing_a_pooled_experiment(setup, make_experiment):
+    client, store, eid = setup
+    x, _ = make_experiment(store, name="shared", seed=3)
+    a, _ = make_experiment(store, name="poolsx-a", pool=[x], seed=4)
+    b, _ = make_experiment(store, name="poolsx-b", pool=[x], seed=5)
+    r = client.get(f"/api/experiments/{a}/similarity", params={"layer": 2, "other": b})
+    assert r.status_code == 400 and "pool" in r.json()["detail"] and "\n" not in r.json()["detail"]
+
+
+def test_similarity_cache_follows_other_experiments_labels(setup, make_experiment):
+    client, store, eid = setup
+    o, _ = make_experiment(store, name="other", seed=1)
+    url = f"/api/experiments/{eid}/similarity"
+    p = {"layer": 3, "other": o}
+    first = client.get(url, params=p).json()
+    lab = [{"name": "late", "color": "#123456", "spans": [[r, 3, 8] for r in range(0, 16, 2)]}]
+    assert client.put(f"/api/experiments/{o}/labels", json=lab).status_code == 200
+    names = [f["name"] for f in client.get(url, params=p).json()["findings"]]
+    assert "late" in names and "late" not in [f["name"] for f in first["findings"]]
+
+
 def test_similarity_cache_follows_labels(client, eid):
     url = f"/api/experiments/{eid}/similarity"
     p = {"layer": 3, "variant": "token", "k": 8}

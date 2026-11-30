@@ -1132,7 +1132,7 @@ def test_sources_tab_hidden_without_results(browser, app):
 
 def test_similarity_tab(browser, app_with_discovery, make_experiment):
     app, store, eid = app_with_discovery
-    other, _ = make_experiment(store, name="elsewhere", seed=5)
+    other, _ = make_experiment(store, name="elsewhere", seed=5, sets={n: [f"question {i}" for i in range(4)] for n in "XY"})
     note = ("Similar directions mean the residual stream moves the same way for both findings at this layer; it does "
             "not mean the same components produce them.")
 
@@ -1158,6 +1158,22 @@ def test_similarity_tab(browser, app_with_discovery, make_experiment):
         assert not any("elsewhere" in n for n in names)
         opts = pg.locator("#sim-other option").all_inner_texts()
         assert opts[0] == "Compare with: none" and "elsewhere" in opts and "synthetic" not in opts[1:]
+        late, _ = make_experiment(store, name="latecomer", seed=6)  # finished after the page loaded its list
+        pg.click("#tab-map")
+        tab_active(pg, "map")
+        pg.click("#tab-similarity")
+        tab_active(pg, "similarity")
+        pg.wait_for_function("[...document.querySelectorAll('#sim-other option')].some(o => o.value === '%s')" % late)
+        calls = []
+        pg.on("request", lambda r: calls.append(r.url) if "/similarity?" in r.url else None)
+        for v in ("1", "2", "1", "2"):  # a slider drag: one request once it settles
+            pg.evaluate("v => { const l = document.getElementById('layer'); l.value = v; "
+                        "l.dispatchEvent(new Event('input', {bubbles: true})); }", v)
+        pg.wait_for_timeout(700)
+        assert len(calls) == 1 and "layer=2" in calls[0]
+        pg.evaluate("() => { const l = document.getElementById('layer'); l.value = 3; "
+                    "l.dispatchEvent(new Event('input', {bubbles: true})); }")
+        pg.wait_for_selector("#sim-pairs li")
         pg.select_option("#sim-other", other)
         pg.wait_for_function("window.__lv.simRows.some(n => n.includes('elsewhere'))")
         pg.locator("#sim-pairs li button").first.click()

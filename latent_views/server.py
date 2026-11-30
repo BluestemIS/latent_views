@@ -729,6 +729,9 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             if other in spec_a.pool or eid in spec_b.pool:
                 raise HTTPException(400, "One experiment pools the other, so their findings overlap and cannot be "
                                          "compared.")
+            if set(spec_a.pool) & set(spec_b.pool):
+                raise HTTPException(400, "The two experiments pool a common experiment, so their findings overlap and "
+                                         "cannot be compared.")
             ds_b = dataset(other)
         key = (eid, other, layer, variant, k)
 

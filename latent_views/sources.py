@@ -68,9 +68,10 @@ def members_hash(members: np.ndarray) -> str:
 
 
 def resolve(ds: Dataset, store: Store, eid: str, kind: str, layer: int, name: str | None = None,
-            variant: str | None = None, k: int | None = None, cluster: int | None = None
+            variant: str | None = None, k: int | None = None, cluster: int | None = None, layers: list | None = None
             ) -> tuple[Finding, np.ndarray]:
-    """The finding and its member rows (generated rows only, ascending)."""
+    """The finding and its member rows (generated rows only, ascending). layers: the parsed "layers" of the
+    discovery file, when the caller has read it already (a cluster is then not read from disk again)."""
     if layer < 1:
         raise FindingError("At layer 0 the only component is the embedding.")
     if layer >= ds.n_points:
@@ -94,7 +95,8 @@ def resolve(ds: Dataset, store: Store, eid: str, kind: str, layer: int, name: st
         path = store.cache_dir(eid) / f"discovery-{variant}-k{k}.json"
         if variant is None or k is None or cluster is None or not path.exists():
             raise FindingError(f"There is no discovery result for variant '{variant}' with k={k}.")
-        layers = json.loads(path.read_text())["layers"]
+        if layers is None:
+            layers = json.loads(path.read_text())["layers"]
         c = next((c for c in layers[layer] if c["id"] == cluster), None) if layer < len(layers) else None
         if c is None:
             raise FindingError(f"There is no cluster {cluster} at layer {layer}.")
@@ -114,12 +116,14 @@ def resolve(ds: Dataset, store: Store, eid: str, kind: str, layer: int, name: st
     return finding, members
 
 
-def finding_size(ds: Dataset, store: Store, members: np.ndarray, layer: int) -> tuple[np.ndarray, float]:
+def finding_size(ds: Dataset, store: Store, members: np.ndarray, layer: int, m_all: np.ndarray | None = None
+                 ) -> tuple[np.ndarray, float]:
     """(u, F): the unit direction from the mean of all generated states to the members' mean, and the members' mean
-    projection minus the generated mean's, both along u (float64)."""
+    projection minus the generated mean's, both along u (float64).
+    m_all: the mean of all generated states at the layer, when the caller has it already."""
     h = ds.layer(layer)
-    gen = np.flatnonzero(ds.generated())
-    m_all = h[gen].mean(0, dtype=np.float64)
+    if m_all is None:
+        m_all = h[np.flatnonzero(ds.generated())].mean(0, dtype=np.float64)
     m_mem = h[np.asarray(members)].mean(0, dtype=np.float64)
     diff = m_mem - m_all
     n = np.linalg.norm(diff)

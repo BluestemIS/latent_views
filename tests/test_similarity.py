@@ -82,17 +82,60 @@ def test_bad_label_is_skipped(synthetic_store):
     assert all(f["kind"] != "label" for f in info) and any(n.startswith("label 'p' skipped:") for n in notes)
 
 
-def test_compare_planted_cross_experiment(tmp_path, make_experiment):
+def _two_experiments(tmp_path, make_experiment, names2=None):
     from latent_views.store import Store
     store = Store(tmp_path / "data")
     e1, direction = make_experiment(store, name="one", seed=1)
-    e2, _ = make_experiment(store, name="two", seed=2, direction=direction)
-    ds1, ds2 = Dataset.open(store, e1), Dataset.open(store, e2)
-    doc = compare(store, (ds1, e1), (ds2, e2), 3, "token", 8)
+    kw = {"sets": {n: [f"question {i}" for i in range(4)] for n in names2}} if names2 else {}
+    e2, _ = make_experiment(store, name="two", seed=2, direction=direction, **kw)
+    return store, e1, e2
+
+
+def test_compare_planted_cross_experiment(tmp_path, make_experiment):
+    store, e1, e2 = _two_experiments(tmp_path, make_experiment, names2=["X", "Y"])
+    doc = compare(store, (Dataset.open(store, e1), e1), (Dataset.open(store, e2), e2), 3, "token", 8)
     names = [(f["exp"], f["name"]) for f in doc["findings"]]
     assert doc["pairs"][0]["cos"] > 0.8
-    assert {names[doc["pairs"][0]["a"]], names[doc["pairs"][0]["b"]]} == {(e1, "A"), (e2, "A")}
+    assert {names[doc["pairs"][0]["a"]], names[doc["pairs"][0]["b"]]} == {(e1, "A"), (e2, "X")}
     assert doc["overlap"][0][1] is None and sorted(doc["order"]) == list(range(len(names)))
+
+
+def test_same_named_sets_across_experiments_are_not_surprising(tmp_path, make_experiment):
+    store, e1, e2 = _two_experiments(tmp_path, make_experiment)
+    doc = compare(store, (Dataset.open(store, e1), e1), (Dataset.open(store, e2), e2), 3, "token", 8)
+    assert [f["name"] for f in doc["findings"]] == ["A", "A"] and doc["cos"][0][1] > 0.8 and doc["pairs"] == []
+
+
+def test_set_pairs_within_an_experiment_are_not_surprising(tmp_path, make_experiment):
+    from latent_views.store import Store
+    store = Store(tmp_path / "data")
+    P = [f"question {i}" for i in range(4)]
+    eid, _ = make_experiment(store, sets={"A": P, "B": P, "C": P})
+    doc = compare(store, (Dataset.open(store, eid), eid), None, 3, "token", 8)
+    assert [f["name"] for f in doc["findings"]] == ["A", "B", "C"] and abs(doc["cos"][0][1]) > 0.3
+    assert doc["pairs"] == []
+
+
+def test_finding_in_the_hidden_second_set_is_not_surprising(synthetic_store):
+    store, eid, _ = synthetic_store
+    # runs 8..15 are set B's: a label inside them points away from A but is no finding of its own
+    store.save_labels(eid, [{"name": "inB", "spans": [[r, 3, 8] for r in range(8, 16)]}])
+    doc = compare(store, (Dataset.open(store, eid), eid), None, 3, "token", 8)
+    names = [f["name"] for f in doc["findings"]]
+    assert names == ["A", "inB"] and doc["cos"][0][1] < -0.8 and doc["overlap"][0][1] == 0.0
+    assert doc["pairs"] == []
+
+
+def test_direction_equals_finding_size(discovery_store):
+    from latent_views.sources import finding_size
+    store, eid = discovery_store
+    ds = Dataset.open(store, eid)
+    store.save_labels(eid, [{"name": "lab", "spans": [[0, 3, 7], [1, 3, 7]]}])
+    ds = Dataset.open(store, eid)
+    info, members, U, _ = findings(ds, store, eid, 3, "token", 8)
+    for m, u in zip(members, U):
+        u2, size = finding_size(ds, store, m, 3)
+        assert np.allclose(u, u2) and size != 0
 
 
 def test_compare_single_experiment(discovery_store):

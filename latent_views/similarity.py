@@ -65,12 +65,15 @@ def leaf_order(C):
     return clusters[0]
 
 
-def surprising(C, overlap, reliable, top: int = TOP_PAIRS):
+def surprising(C, overlap, reliable, top: int = TOP_PAIRS, skip=None):
+    """skip: optional boolean [n, n], True for pairs left out for another reason."""
     n = len(C)
     pairs = []
     for i in range(n):
         for j in range(i + 1, n):
             if not (reliable[i] and reliable[j]):
+                continue
+            if skip is not None and skip[i][j]:
                 continue
             if overlap is not None:
                 o = overlap[i][j]
@@ -97,6 +100,7 @@ def findings(ds, store, eid: str, layer: int, variant: str, k: int):
     for lab in ds.labels:
         wanted.append(("label", lab.get("name"), {}, None))
     path = store.cache_dir(eid) / f"discovery-{variant}-k{k}.json"
+    layers = None
     if path.exists():
         layers = json.loads(path.read_text())["layers"]
         for c in (layers[layer] if layer < len(layers) else []):
@@ -106,18 +110,17 @@ def findings(ds, store, eid: str, layer: int, variant: str, k: int):
         notes.append(f"{name} has no discovery for {variant} k={k}: only its sets and labels are compared.")
 
     info, members_out, dirs = [], [], []
-    h, gen_mean, runs = None, None, ds.tokens.run
+    runs = ds.tokens.run
+    h = ds.layer(layer) if 1 <= layer < ds.n_points else None
+    gen_mean = h[np.flatnonzero(ds.generated())].mean(0, dtype=np.float64) if h is not None else None
     for kind, fname, kw, tag in wanted:
         try:
-            finding, members = resolve(ds, store, eid, kind, layer, name=fname, **kw)
-            u, size = finding_size(ds, store, members, layer)
+            finding, members = resolve(ds, store, eid, kind, layer, name=fname, layers=layers, **kw)
+            u, size = finding_size(ds, store, members, layer, m_all=gen_mean)
         except FindingError as e:
             label = fname if fname is not None else f"{variant} k{k} cluster {kw['cluster']}"
             notes.append(f"{kind} '{label}' skipped: {e}")
             continue
-        if h is None:
-            h = ds.layer(layer)
-            gen_mean = h[np.flatnonzero(ds.generated())].mean(0, dtype=np.float64)
         P = np.asarray(h @ u.astype(h.dtype), np.float64)
         desc = describe(members, ds, P[:, None], np.array([P[members].max()]), k_passages=3, ctx=12)
         info.append({"exp": eid, "kind": kind, "name": finding.name, "variant": finding.variant, "k": finding.k,
@@ -131,6 +134,20 @@ def findings(ds, store, eid: str, layer: int, variant: str, k: int):
     return info, members_out, U, notes
 
 
+def hidden_members(ds, layer: int):
+    """The generated rows of the second set of a two-set experiment (not a finding, roughly the first's mirror image),
+    or None."""
+    if len(ds.sets) != 2:
+        return None
+    return np.flatnonzero((ds.tokens.set == 1) & ds.generated())
+
+
+def _contained(m, hidden) -> float:
+    if hidden is None or not len(m) or not len(hidden):
+        return 0.0
+    return len(np.intersect1d(m, hidden)) / min(len(m), len(hidden))
+
+
 def compare(store, a, b, layer: int, variant: str, k: int) -> dict:
     """Findings of A (and B) at a layer, their cosines, within-experiment overlap and the surprising pairs."""
     from latent_views.sources import FindingError
@@ -138,13 +155,15 @@ def compare(store, a, b, layer: int, variant: str, k: int) -> dict:
     ds_a, ea = a
     if b is not None and b[0].d_model != ds_a.d_model:
         raise FindingError("The two experiments have different state sizes, so their directions cannot be compared.")
-    info, members, notes, owner, dirs = [], [], [], [], []
+    info, members, notes, owner, dirs, mirror = [], [], [], [], [], []
     for side, (ds, eid) in enumerate([a] + ([b] if b is not None else [])):
         i, m, U, n = findings(ds, store, eid, layer, variant, k)
         info += i
         members += m
         notes += n
         owner += [side] * len(i)
+        hid = hidden_members(ds, layer)
+        mirror += [_contained(x, hid) for x in m]
         dirs.append(U)
     U = np.concatenate(dirs) if dirs else np.zeros((0, ds_a.d_model))
     C = cosines(U)
@@ -154,7 +173,18 @@ def compare(store, a, b, layer: int, variant: str, k: int) -> dict:
         idx = [i for i in range(n) if owner[i] == side]
         O[np.ix_(idx, idx)] = containment([members[i] for i in idx])
     reliable = [f["reliability"] is not None and f["reliability"] >= RELIABLE for f in info]
-    pairs = surprising(C, O, reliable)
+    skip = np.zeros((n, n), bool)
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            both_sets = info[i]["kind"] == "set" and info[j]["kind"] == "set"
+            if owner[i] == owner[j]:
+                # a set against a set is the experiment's design; a finding in the hidden mirror set is A's opposite
+                skip[i, j] = both_sets or mirror[i] >= OVERLAP or mirror[j] >= OVERLAP
+            else:
+                skip[i, j] = both_sets and info[i]["name"] == info[j]["name"]  # same prompts: alike by construction
+    pairs = surprising(C, O, reliable, skip=skip)
     overlap = [[None if np.isnan(x) else float(x) for x in row] for row in O]
     return {"layer": layer, "findings": info, "order": leaf_order(C), "cos": C.tolist(), "overlap": overlap,
             "pairs": pairs, "notes": notes}

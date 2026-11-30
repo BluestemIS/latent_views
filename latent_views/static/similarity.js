@@ -55,17 +55,23 @@ export function createSimilarity(ctx) {
   }
 
   // done experiments on the same model, not this one, not ones it pools, not ones that pool it
-  async function loadCandidates() {
+  async function loadCandidates(fresh = false) {
     const my = ++candSeq, eid = S.eid;
     const pool = S.detail?.spec?.pool ?? [], model = S.detail?.spec?.model;
-    const base = S.experiments.filter((e) => e.id !== eid && e.status === 'done' && e.model === model
+    let list = S.experiments;
+    if (fresh) { // the tab was shown: an experiment that finished since the list was loaded counts
+      list = await api('api/experiments').catch(() => S.experiments);
+      if (my !== candSeq || eid !== S.eid) return;
+    }
+    const base = list.filter((e) => e.id !== eid && e.status === 'done' && e.model === model
       && !pool.includes(e.id));
     renderPicker(base);
     const specs = await Promise.all(base.map((e) => api(`api/experiments/${enc(e.id)}`).then((d) => d.spec.pool ?? [])
       .catch(() => [])));
     if (my !== candSeq || eid !== S.eid) return;
     pooledBy = new Map(base.map((e, i) => [e.id, specs[i]]));
-    const ok = base.filter((e) => !pooledBy.get(e.id).includes(eid));
+    const ok = base.filter((e) => !pooledBy.get(e.id).includes(eid)
+      && !pooledBy.get(e.id).some((p) => pool.includes(p)));
     if (ok.length !== base.length) {
       renderPicker(ok);
       if (R.other && !ok.some((e) => e.id === R.other)) fetchNow();
@@ -84,6 +90,7 @@ export function createSimilarity(ctx) {
     const done = S.detail?.meta?.status === 'done';
     $('#tab-similarity').hidden = !done;
     ++seq;
+    clearTimeout(layerTimer);
     Object.assign(R, { status: 'idle', msg: '', data: null, eid: null, other: '', sel: null, geom: null, key: null });
     S.simRows = [];
     if (done) loadCandidates();
@@ -91,11 +98,16 @@ export function createSimilarity(ctx) {
     render();
   }
 
+  let layerTimer = null;
   function layerChanged() {
-    if (S.tab === 'similarity') fetchNow();
+    if (S.tab !== 'similarity') return;
+    clearTimeout(layerTimer); // dragging the slider: one request when it settles
+    layerTimer = setTimeout(fetchNow, 200);
   }
 
   function shown() {
+    clearTimeout(layerTimer);
+    if (S.detail?.meta?.status === 'done') loadCandidates(true); // an experiment that finished since appears now
     fetchNow();
   }
 
