@@ -429,18 +429,50 @@ function fmtScore(s) {
   return `${s.acc.toFixed(2)} (${METHOD[s.method] ?? s.method}, control ${s.control.toFixed(2)})`;
 }
 
+// the readout box: open (every score) or folded (the best score and a count), so it does not cover the map when
+// there are many sets. Until the viewer chooses, it folds itself when there are more than READOUT_ROWS scores; the
+// choice is remembered in this browser.
+const READOUT_ROWS = 4;
+let readoutChoice = (() => { try { return localStorage.getItem('lv-readout'); } catch { return null; } })();
+function setReadoutChoice(open) {
+  readoutChoice = open ? 'open' : 'folded';
+  try { localStorage.setItem('lv-readout', readoutChoice); } catch { /* private window: per page load only */ }
+  renderReadout();
+}
+
+function scoreLine(name, s, color) {
+  const li = el('li');
+  const i = el('i', 'sw');
+  i.style.background = color ?? 'transparent';
+  li.append(i, el('span', 'ro-name', `${name}: `), el('span', s.acc == null ? 'muted' : null, fmtScore(s)));
+  return li;
+}
+
 function renderReadout() {
   const r = $('#readout');
   r.replaceChildren();
   if (!S.detail || S.detail.meta.status !== 'done') return;
   const v = S.view && S.view.layer === S.layer && S.view.mode === S.mode ? S.view : null;
-  const head = el('div', 'ro-head');
-  const pct = v ? `${Math.round(100 * v.var_ratio.slice(0, S.dim).reduce((a, b) => a + (b ?? 0), 0))}%` : '…';
-  head.append(el('b', null, layerName(S.layer)), ` · PC1–${S.dim} explain ${pct}`);
-  r.appendChild(head);
   // set scores from /scores; label scores from the view (its layer's are always there; /scores has only the layers
   // computed since the labels last changed)
   const all = S.scores?.[S.mode]?.[S.layer], sc = all || v ? { ...all, ...v?.scores } : null;
+  const entries = sc ? scoreEntries(sc) : [];
+  const open = readoutChoice ? readoutChoice === 'open' : entries.length <= READOUT_ROWS;
+  r.classList.toggle('folded', !open);
+
+  const head = el('div', 'ro-head');
+  const pct = v ? `${Math.round(100 * v.var_ratio.slice(0, S.dim).reduce((a, b) => a + (b ?? 0), 0))}%` : '…';
+  head.append(el('b', null, layerName(S.layer)), ` · PC1–${S.dim} explain ${pct}`);
+  if (entries.length > 1) {
+    const t = el('button', 'link ro-toggle', open ? 'fold' : `all ${entries.length}`);
+    t.type = 'button';
+    t.setAttribute('aria-expanded', String(open));
+    t.title = open ? 'Show only the best score' : 'Show every score';
+    t.addEventListener('click', () => setReadoutChoice(!open));
+    head.append(' ', t);
+  }
+  r.appendChild(head);
+
   const sep = el('div', 'ro-sep');
   sep.title = 'Held-out balanced accuracy of a linear classifier in the full space, holding out whole prompts; ' +
     'the control is the same classifier trained on shuffled labels.';
@@ -449,12 +481,18 @@ function renderReadout() {
     sep.append(' …');
   } else {
     const ul = el('ul');
-    for (const [name, s, color] of scoreEntries(sc)) {
-      const li = el('li');
-      const i = el('i', 'sw');
-      i.style.background = color ?? 'transparent';
-      li.append(i, el('span', 'ro-name', `${name}: `), el('span', s.acc == null ? 'muted' : null, fmtScore(s)));
-      ul.appendChild(li);
+    if (open) {
+      for (const [name, s, color] of entries) ul.appendChild(scoreLine(name, s, color));
+    } else {
+      // folded: the best scored entry (the map's honesty needs a number on screen), then how many are hidden
+      const scored = entries.filter(([, s]) => s.acc != null);
+      const best = scored.reduce((a, b) => (b[1].acc > a[1].acc ? b : a), scored[0] ?? entries[0]);
+      if (best) {
+        const li = scoreLine(...best);
+        li.querySelector('.ro-name').textContent = `best, ${best[0]}: `;
+        ul.appendChild(li);
+      }
+      if (entries.length > 1) ul.appendChild(el('li', 'muted', `+ ${entries.length - 1} more`));
     }
     sep.appendChild(ul);
   }

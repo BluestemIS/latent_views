@@ -149,6 +149,8 @@ option.dim { color: var(--muted); }
 #readout li { display: flex; align-items: baseline; flex-wrap: wrap; }
 #readout li .sw { align-self: center; }
 .ro-name { font-weight: 600; margin-right: 4px; }
+.ro-toggle { font-size: 0.75rem; margin-left: 4px; }
+#readout.folded { max-height: none; }
 #message {
   position: absolute; z-index: 3; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(30em, calc(100% - 32px));
   padding: 12px 16px; background: var(--paper); border: 1px solid var(--rule); border-radius: 8px; text-align: center; font-size: 0.9rem;
