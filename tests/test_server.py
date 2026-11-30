@@ -794,3 +794,31 @@ def test_label_edit_makes_result_stale(setup, monkeypatch):
     wait_idle(client)
     assert client.get(f"{base}/{k2}").status_code == 200
     assert [c[:2] for c in calls] == [("direct", k1), ("direct", k2)]
+
+
+def test_rerun_discovery_makes_cluster_result_stale(setup, monkeypatch):
+    """A cluster whose members change (discovery re-run) gets a new key: no cached result, the old one still
+    readable, and ablating the old one is refused."""
+    from latent_views.dataset import Dataset
+    from latent_views.discovery import discover
+    client, store, eid = setup
+    calls = fake_sources(monkeypatch)
+    discover(Dataset.open(store, eid), store, eid, ks=(8,), variant="token")
+    path = store.cache_dir(eid) / "discovery-token-k8.json"
+    doc = json.loads(path.read_text())
+    L, c = next((L, c) for L, cs in enumerate(doc["layers"]) if L >= 1 for c in cs if c["stable"])
+    base = f"/api/experiments/{eid}/sources"
+    body = {"kind": "cluster", "layer": L, "variant": "token", "k": 8, "cluster": c["id"]}
+    k1 = client.post(base, json=body).json()["key"]
+    wait_idle(client)
+    assert client.post(base, json=body).json() == {"key": k1, "cached": True}
+    c["members"] = sorted(c["members"])[:-1]
+    path.write_text(json.dumps(doc))
+    r = client.post(base, json=body)
+    k2 = r.json()["key"]
+    assert r.status_code == 202 and k2 != k1 and "cached" not in r.json()
+    wait_idle(client)
+    assert client.get(f"{base}/{k1}").status_code == 200 and client.get(f"{base}/{k2}").status_code == 200
+    r = client.post(f"{base}/{k1}/ablate", json={"top": 3})
+    assert r.status_code == 409 and "changed" in r.json()["detail"]
+    assert [x[:2] for x in calls] == [("direct", k1), ("direct", k2)]

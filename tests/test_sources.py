@@ -54,7 +54,26 @@ def test_resolve_cluster(discovery_store):
     L, c = found[0]
     f, m = resolve(ds, store, eid, "cluster", L, variant="token", k=8, cluster=c["id"])
     assert m.tolist() == sorted(c["members"])
-    assert f.key() == f"cluster-token-k8-L{L}-c{c['id']}"
+    assert f.key() == f"cluster-token-k8-L{L}-c{c['id']}-{f.members_hash[:10]}"
+    assert Finding.from_dict(f.to_dict()) == f
+
+
+def test_cluster_key_changes_with_members(discovery_store):
+    """Discovery re-run with other members for the same cluster id gives a new key; the same members keep it."""
+    import json
+    store, eid = discovery_store
+    ds = Dataset.open(store, eid)
+    path = store.cache_dir(eid) / "discovery-token-k8.json"
+    doc = json.loads(path.read_text())
+    L, c = next((L, c) for L, cs in enumerate(doc["layers"]) if L >= 1 for c in cs if c["stable"])
+    f1, _ = resolve(ds, store, eid, "cluster", L, variant="token", k=8, cluster=c["id"])
+    path.write_text(json.dumps(doc))
+    assert resolve(ds, store, eid, "cluster", L, variant="token", k=8, cluster=c["id"])[0].key() == f1.key()
+    c["members"] = sorted(c["members"])[:-1]
+    path.write_text(json.dumps(doc))
+    f2, m2 = resolve(ds, store, eid, "cluster", L, variant="token", k=8, cluster=c["id"])
+    assert f2.key() != f1.key() and f2.key().startswith(f"cluster-token-k8-L{L}-c{c['id']}-")
+    assert len(m2) == len(c["members"])
 
 
 def test_label_key_changes_with_spans():

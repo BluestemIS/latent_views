@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Literal
 
 import numpy as np
@@ -19,8 +19,8 @@ from latent_views.analysis import _write_atomic
 from latent_views.dataset import Dataset
 from latent_views.store import Store, _slug
 
-__all__ = ["Finding", "FindingError", "resolve", "spans_hash", "finding_size", "select_runs", "run_ids", "save", "load",
-           "sample_rows", "direct", "means_path", "component_means", "disagree", "ablate"]
+__all__ = ["Finding", "FindingError", "resolve", "spans_hash", "members_hash", "finding_size", "select_runs", "run_ids",
+           "save", "load", "sample_rows", "direct", "means_path", "component_means", "disagree", "ablate"]
 
 
 class FindingError(Exception):
@@ -36,10 +36,12 @@ class Finding:
     k: int | None = None
     cluster: int | None = None
     spans_hash: str | None = None
+    members_hash: str | None = None  # clusters: a re-run discovery that changes the members gives a new key
 
     def key(self) -> str:
         if self.kind == "cluster":
-            return f"cluster-{_slug(self.variant or '')}-k{self.k}-L{self.layer}-c{self.cluster}"
+            return (f"cluster-{_slug(self.variant or '')}-k{self.k}-L{self.layer}-c{self.cluster}-"
+                    f"{(self.members_hash or '')[:10]}")
         if self.kind == "label":
             return f"label-L{self.layer}-{_slug(self.name)}-{(self.spans_hash or '')[:10]}"
         return f"set-L{self.layer}-{_slug(self.name)}"
@@ -55,6 +57,11 @@ class Finding:
 def spans_hash(label: dict) -> str:
     spans = sorted([int(x) for x in s] for s in label["spans"])
     return hashlib.sha256(json.dumps(spans, separators=(",", ":")).encode()).hexdigest()
+
+
+def members_hash(members: np.ndarray) -> str:
+    rows = sorted(int(x) for x in members)
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
 
 
 def resolve(ds: Dataset, store: Store, eid: str, kind: str, layer: int, name: str | None = None,
@@ -99,6 +106,8 @@ def resolve(ds: Dataset, store: Store, eid: str, kind: str, layer: int, name: st
     members = np.flatnonzero(mask)
     if not len(members):
         raise FindingError("This finding has no generated tokens.")
+    if kind == "cluster":
+        finding = replace(finding, members_hash=members_hash(members))
     return finding, members
 
 
