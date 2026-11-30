@@ -1026,6 +1026,12 @@ async function pollOnce() {
 
 const map = createMap($('#map'), { onHover: onMapHover, onClick: onMapClick,
   onLasso: (rows) => openLabelDialog(spansOfRows(rows, S.mode === 'run')) });
+$('#lasso-mode').addEventListener('click', (e) => {
+  const on = e.currentTarget.getAttribute('aria-pressed') !== 'true';
+  e.currentTarget.setAttribute('aria-pressed', String(on));
+  e.currentTarget.textContent = `Lasso mode: ${on ? 'on' : 'off'}`;
+  map.setLassoMode(on);
+});
 const tabs = createTabs({
   S, api, el, svg, css, hexRgb, layerName, setName, setColor, promptText, sampleNo, runTokens, runOfTokenRow,
   spansOfRows,

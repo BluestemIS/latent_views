@@ -134,6 +134,8 @@ option.dim { color: var(--muted); }
   background: var(--panel); border: 1px solid var(--rule); border-radius: 8px;
 }
 #map canvas { display: block; position: absolute; inset: 0; touch-action: none; }
+#map.lassoing canvas { cursor: crosshair; }
+#lasso-mode[aria-pressed="true"] { font-weight: 700; }
 .map-labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 .centroid {
   position: absolute; left: 0; top: 0; font-size: 0.8rem; font-weight: 700; white-space: nowrap;

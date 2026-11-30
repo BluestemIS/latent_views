@@ -350,6 +350,36 @@ def test_label_from_lasso(browser, app):
     check(browser, app, act)
 
 
+def test_lasso_mode_works_with_touch(browser, app):
+    """Lasso mode: a plain drag, here with touch pointer events as a finger makes them, draws the lasso."""
+    app, store, eid = app
+
+    def act(pg, url, w):
+        reset_labels(pg, url, eid)
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.click("#lasso-mode")
+        assert pg.get_attribute("#lasso-mode", "aria-pressed") == "true" and "on" in pg.inner_text("#lasso-mode")
+        pg.evaluate("""() => {
+          const c = document.querySelector('#map canvas'), b = c.getBoundingClientRect();
+          const cx = b.left + b.width / 2, cy = b.top + b.height / 2, r = 0.3 * Math.min(b.width, b.height);
+          const ev = (type, x, y) => c.dispatchEvent(new PointerEvent(type, { pointerId: 7, pointerType: 'touch',
+            isPrimary: true, button: type === 'pointermove' ? -1 : 0, clientX: x, clientY: y, bubbles: true }));
+          ev('pointerdown', cx - r, cy - r);
+          for (const [x, y] of [[cx + r, cy - r], [cx + r, cy + r], [cx - r, cy + r]]) ev('pointermove', x, y);
+          ev('pointerup', cx - r, cy + r);
+        }""")
+        pg.wait_for_selector("#label-dialog[open]")
+        pg.fill("#ld-name", "touched")
+        pg.click("#ld-save")
+        pg.wait_for_selector("#labels li:has-text('touched')")
+        assert get_labels(pg, url, eid)[0]["spans"]
+        pg.click("#lasso-mode")
+        assert pg.get_attribute("#lasso-mode", "aria-pressed") == "false"
+    check(browser, app, act)
+
+
 def test_label_while_job_runs(browser, synthetic_store):
     """While a job holds the GPU, a labelled experiment's cached layers are still drawn: the label scores the view
     cannot compute yet are marked pending in the readout, and arrive when the job ends. This holds for the layer

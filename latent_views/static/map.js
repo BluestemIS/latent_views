@@ -23,9 +23,10 @@ function cssColor(el, name) {
   return getComputedStyle(el).getPropertyValue(name).trim() || '#888';
 }
 
-// Shift-drag draws a lasso: on release, onLasso gets the rows of the points inside the polygon (as projected now).
+// Shift-drag draws a lasso, as does any drag (mouse, finger or pen) while lasso mode is on: on release, onLasso gets
+// the rows of the points inside the polygon (as projected now).
 // createMap(el, {onHover(row, {x, y}), onClick(row), onLasso(rows)}) ->
-//   {setPoints(view, colors, runsOf), setDim(2|3), highlight(rows), resize(), reset()}
+//   {setPoints(view, colors, runsOf), setDim(2|3), highlight(rows), resize(), reset(), setLassoMode(on)}
 // view: {coords (x y z per point), rows (one per point), regions ({set: {centroid, nearest}} or null),
 //        center ([3]) and scale (normalisation shared by every filtering of one view; computed when absent)}
 // colors: r g b (0..1) per point. runsOf: run id per point (consecutive points of one run are joined), or null.
@@ -272,17 +273,17 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
   const lassoLine = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
   lassoSvg.appendChild(lassoLine);
   el.appendChild(lassoSvg);
-  let lasso = null;
+  let lasso = null, lassoMode = false;
   const local = (e) => {
     const r = renderer.domElement.getBoundingClientRect();
     return [e.clientX - r.left, e.clientY - r.top];
   };
   el.addEventListener('pointerdown', (e) => {
-    if (!e.shiftKey || e.button !== 0) return;
+    if (!(e.shiftKey || lassoMode) || e.button !== 0 || !e.isPrimary) return;
     e.stopPropagation();
     e.preventDefault();
     lasso = { id: e.pointerId, pts: [local(e)] };
-    el.setPointerCapture(e.pointerId);
+    try { el.setPointerCapture(e.pointerId); } catch { /* a pointer the browser does not track: no capture */ }
     lassoSvg.style.display = 'block';
     lassoLine.setAttribute('points', '');
   }, true);
@@ -298,7 +299,7 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
     const { pts } = lasso;
     lasso = null;
     lassoSvg.style.display = 'none';
-    if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    try { if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId); } catch { /* see above */ }
     if (e.type === 'pointerup' && pts.length >= 3) {
       const sel = inside(pts);
       if (sel.length) onLasso(sel);
@@ -344,5 +345,10 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
   });
   setDim(3);
   resize();
-  return { setPoints, setDim, highlight, resize, reset };
+  function setLassoMode(on) {
+    lassoMode = Boolean(on);
+    el.classList.toggle('lassoing', lassoMode);
+  }
+
+  return { setPoints, setDim, highlight, resize, reset, setLassoMode };
 }
