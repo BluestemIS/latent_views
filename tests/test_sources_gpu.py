@@ -1,13 +1,16 @@
 """Direct contribution on a small real experiment: the shares of the embedding and every earlier head and MLP add up to
-the finding's size F."""
+the finding's size F. Mean ablation of the top components: replacing one by its mean removes part of the finding."""
+import json
+
 import numpy as np
 import pytest
 import torch
 
 from latent_views.capture import capture_experiment, n_points
 from latent_views.dataset import Dataset
-from latent_views.sources import (_head_vectors, _project, component_means, direct, finding_size, means_path,
-                                  resolve, run_ids, sample_rows)
+from latent_views.sources import (EMBEDDING, FindingError, _ablation_rows, _head_vectors, _project, ablate,
+                                  component_means, direct, finding_size, load, means_path, resolve, run_ids,
+                                  sample_rows, save)
 from latent_views.store import ExperimentSpec, SetSpec, Store
 
 pytestmark = pytest.mark.gpu
@@ -147,3 +150,130 @@ def test_direct_writes_means(rt, small_real):
         tot += acts[Node(2, "mlp")][torch.tensor(gen, device=rt.dev)].double().sum(0)
         n += int(gen.sum())
     np.testing.assert_allclose(means["L2.MLP"], (tot / n).cpu().numpy(), rtol=1e-3, atol=1e-4)
+
+
+def test_head_write_is_o_proj_of_its_slice(rt, small_real):
+    """A head's write along u, x . (W_O[:, slice]^T u), is o_proj applied to an input with only that head's slice
+    nonzero, dotted with u: for a DeltaNet (linear) head and a full-attention head."""
+    from llm_common.nodes import Node, forward, head_acts
+    store, eid = small_real
+    ds = Dataset.open(store, eid)
+    L = len(rt.layers)
+    finding, members = resolve(ds, store, eid, "set", L, name="A")
+    u, _ = finding_size(ds, store, members, L)
+    _, V, u_t = _head_vectors(rt, u, L)
+    acts = head_acts(rt, forward(rt, run_ids(ds, store, 0), keep=True, positions=[0]))
+    for kind in ("linear", "full"):
+        l = next(l for l in range(L) if rt.layer_kind(l) == kind)
+        h, w = rt.n_heads(l) - 1, rt.head_width(l)
+        x = acts[Node(l, "head", h)]  # [T, w] bf16
+        z = torch.zeros(x.shape[0], rt.n_heads(l) * w, dtype=x.dtype, device=x.device)
+        z[:, h * w:(h + 1) * w] = x
+        with torch.inference_mode():
+            ref = rt.o_proj(l)(z).float() @ u_t
+        got = x.float() @ V[l][h]
+        assert (got - ref).abs().max().item() < 2e-2 * ref.abs().max().item() + 1e-3, kind
+
+
+def _direct_saved(rt, ds, store, eid, finding, members, **kw):
+    r = direct(rt, ds, store, eid, finding, members, **kw)
+    save(store, eid, finding, r)
+    return r
+
+
+def test_ablate_requires_direct(rt, small_real):
+    store, eid = small_real
+    ds = Dataset.open(store, eid)
+    finding, members = resolve(ds, store, eid, "set", 3, name="A")
+    with pytest.raises(FindingError, match="Run direct contribution first"):
+        ablate(rt, ds, store, eid, finding, members)
+    for top in (0, 61):
+        with pytest.raises(ValueError):
+            ablate(rt, ds, store, eid, finding, members, top=top)
+
+
+def test_ablate_strong_component(rt, small_real):
+    """Ablating the largest-share node reduces the finding (effect has its share's sign); the clean replay of the
+    same rows matches the stored states' F; the embedding is never tested."""
+    store, eid = small_real
+    ds = Dataset.open(store, eid)
+    finding, members = resolve(ds, store, eid, "set", 6, name="A")
+    r = _direct_saved(rt, ds, store, eid, finding, members)
+    calls = []
+    a = ablate(rt, ds, store, eid, finding, members, top=5, progress=lambda d, t: calls.append((d, t)))
+    assert load(store, eid, finding.key()) == json.loads(json.dumps(a))  # saved
+    assert a["ablation_runs"] == 3 and calls[-1] == (3, 3)
+    assert a["ablation_top"] == 5 and a["ablation_skipped"] == [EMBEDDING]
+    tested = [c for c in a["components"] if c["ablation"] is not None]
+    nodes = [c for c in r["components"] if c["kind"] != "embedding"]
+    assert [c["key"] for c in tested] == [c["key"] for c in nodes[:5]]
+    assert next(c for c in a["components"] if c["kind"] == "embedding")["ablation"] is None
+    for c in tested:
+        ab = c["ablation"]
+        assert set(ab) == {"effect", "frac", "disagree"} and np.isfinite(ab["effect"])
+        assert ab["frac"] == pytest.approx(ab["effect"] / a["F_clean"])
+    top1 = tested[0]
+    assert np.sign(top1["ablation"]["effect"]) == np.sign(top1["share"]), top1
+    # F_clean (replayed, no intervention) equals the stored states' F over the same member and baseline rows
+    rm, mem, base = _ablation_rows(ds, members, a)
+    assert len(rm) == 3 and a["ablation_members_used"] == len(mem)
+    h = ds.layer(6)
+    u, _ = finding_size(ds, store, members, 6)
+    F_s = h[mem].mean(0, dtype=np.float64) @ u - h[base].mean(0, dtype=np.float64) @ u
+    assert a["F_clean"] == pytest.approx(F_s, rel=3e-2)
+    assert a["F_clean"] == pytest.approx(a["F"], rel=3e-2)  # every member run tested here
+    # a smaller re-run clears the old ablations
+    a = ablate(rt, ds, store, eid, finding, members, top=1)
+    assert sum(c["ablation"] is not None for c in a["components"]) == 1
+
+
+def test_ablate_single_run(rt, small_real):
+    """A hand label on one run, with sampled direct caps: ablation uses that one run and the direct pass's baseline."""
+    store, eid = small_real
+    t = store.tokens(eid)
+    n_prompt = int(t.is_prompt[t.run == 2].sum())
+    store.save_labels(eid, [{"name": "one", "spans": [[2, n_prompt + 2, n_prompt + 9]]}])
+    ds = Dataset.open(store, eid)
+    finding, members = resolve(ds, store, eid, "label", 5, name="one")
+    r = _direct_saved(rt, ds, store, eid, finding, members, cap=1, baseline_cap=3)
+    a = ablate(rt, ds, store, eid, finding, members, top=3)
+    assert a["ablation_runs"] == 1 and a["ablation_members_used"] == len(members)
+    rm, mem, base = _ablation_rows(ds, members, a)
+    _, rb, _, base_direct, _ = sample_rows(ds, members, 1, 3)
+    np.testing.assert_array_equal(base, base_direct)
+    assert sum(c["ablation"] is not None for c in a["components"]) == 3
+    assert a["F_clean"] == pytest.approx(r["F"], rel=3e-2)
+
+
+def test_ablate_shared_early_layers(rt, small_real, monkeypatch):
+    """nodes.forward runs the layers before the earliest ablated node on one row and widens at that layer; the residual
+    hook still sees one row per tested node, and the effects match running every layer on every row."""
+    from llm_common import nodes
+    store, eid = small_real
+    ds = Dataset.open(store, eid)
+    finding, members = resolve(ds, store, eid, "set", 8, name="B")
+    r = _direct_saved(rt, ds, store, eid, finding, members)
+    # test only nodes past layer 0, so the batch widens at a layer > 0 (the shared path)
+    late = [c for c in r["components"] if c["kind"] != "embedding" and c["layer"] >= 2]
+    r["components"] = [c for c in r["components"] if c["kind"] == "embedding"] + late
+    save(store, eid, finding, r)
+    widened = []
+    orig = nodes._hooks
+
+    def spy(rt_, rows, keep, grad, acts, vocab=None, expand_at=None):
+        widened.append(expand_at)
+        return orig(rt_, rows, keep, grad, acts, vocab, expand_at)
+
+    monkeypatch.setattr(nodes, "_hooks", spy)
+    shared = ablate(rt, ds, store, eid, finding, members, top=4)
+    assert widened and all(e is not None and e >= 2 for e in widened), widened
+    save(store, eid, finding, r)
+    monkeypatch.setattr(nodes, "SHARE_EARLY_LAYERS", False)
+    widened.clear()
+    full = ablate(rt, ds, store, eid, finding, members, top=4)
+    assert widened and all(e is None for e in widened)
+    for a, b in zip(shared["components"], full["components"]):
+        assert a["key"] == b["key"]
+        if a["ablation"] is not None:
+            assert a["ablation"]["effect"] == pytest.approx(b["ablation"]["effect"], abs=2e-2 * abs(full["F_clean"]))
+    assert shared["F_clean"] == pytest.approx(full["F_clean"], rel=1e-2)

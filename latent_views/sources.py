@@ -1,6 +1,7 @@
 """Findings (a stable discovery cluster, a hand label or a set, at one layer): their member rows, direction and size,
 cache keys, run selection, and save/load of results; and the direct contribution of the embedding and of every head and
-MLP before the finding's layer to its size (one teacher-forced replay per stored run, on the GPU)."""
+MLP before the finding's layer to its size (one teacher-forced replay per stored run, on the GPU); and mean ablation of
+the top components by direct share, to show where direct credit and causal effect disagree."""
 from __future__ import annotations
 
 import hashlib
@@ -19,7 +20,7 @@ from latent_views.dataset import Dataset
 from latent_views.store import Store, _slug
 
 __all__ = ["Finding", "FindingError", "resolve", "spans_hash", "finding_size", "select_runs", "run_ids", "save", "load",
-           "sample_rows", "direct", "means_path", "component_means"]
+           "sample_rows", "direct", "means_path", "component_means", "disagree", "ablate"]
 
 
 class FindingError(Exception):
@@ -182,7 +183,8 @@ def means_path(store: Store, eid: str, key: str):
 
 
 def component_means(store: Store, eid: str, key: str) -> dict[str, np.ndarray] | None:
-    """Node key -> the node's mean activation over the generated tokens of the direct pass's runs (None before it ran)."""
+    """Node key -> the node's mean activation over the direct pass's baseline rows (sample_rows: the generated tokens
+    of its baseline runs), the ablation baseline; None before the direct pass ran."""
     p = means_path(store, eid, key)
     if not p.exists():
         return None
@@ -275,8 +277,99 @@ def direct(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
 
     means = {n.key(): (s / n_gen).float().cpu().numpy() for n, s in act_sum.items()}
     _write_atomic(means_path(store, eid, finding.key()), lambda f: np.savez(f, **means))
-    return {"finding": finding.to_dict(), "layer": L, "F": F, "F_all": F_all, "runs_used": len(runs),
+    return {"finding": finding.to_dict(), "layer": L, "F": F, "F_all": F_all, "cap": cap, "baseline_cap": baseline_cap,
+            "runs_used": len(runs),
             "runs_total": len(np.unique(t.run[ds.generated()])), "runs_members": len(rm), "runs_baseline": len(rb),
             "sampled": sampled, "members_used": n_mem,
             "generated_used": n_gen, "sum_shares": total, "rounding": abs(total - F) / abs(F),
             "components": comps, "by_layer": by_layer}
+
+
+ABLATION_MAX_TOP = 60
+
+
+def disagree(d: float, a: float) -> bool:
+    """Direct share and ablation effect (both fractions of F) differ by more than half of the larger one."""
+    return abs(d - a) > 0.5 * max(abs(d), abs(a))
+
+
+def _ablation_rows(ds: Dataset, members: np.ndarray, result: dict, max_runs: int = 32, seed: int = 0
+                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(runs, member rows, baseline rows) of an ablation: up to `max_runs` of the direct pass's member runs (seeded),
+    the members in them, and the direct pass's baseline rows (the same sample_rows call, from its stored caps)."""
+    rm, _, mem, base, _ = sample_rows(ds, members, result["cap"], result["baseline_cap"])
+    if len(rm) > max_runs:
+        rm = np.sort(np.random.default_rng([seed, 2]).choice(rm, max_runs, replace=False))
+    mem = mem[np.isin(ds.tokens.run[mem], rm)]
+    return rm, mem, base
+
+
+def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: np.ndarray, top: int = 20,
+           max_runs: int = 32, progress: Callable[[int, int], None] = lambda done, total: None) -> dict:
+    """Mean ablation of the `top` nodes by |direct share| (the embedding is not a node and is never ablated; the result
+    says so in ablation_skipped). Each is replaced at every position by its mean over the direct pass's baseline rows
+    (component_means), on up to `max_runs` of the direct pass's member runs (seeded), one batch per run with one row
+    per tested node plus a clean row. The residual at L is read with a hook on decoder layer L-1.
+
+    effect_c = mean_members(h_L . u)_clean - mean_members(h_L . u)_ablated, over the members in those runs (weighted
+    by member tokens): how much of the finding disappears. Only the member side is replayed; the baseline (the
+    average token) is the direct pass's, from the stored states over its baseline rows, and is not re-ablated, so it
+    cancels in the effect. F_clean = mean_members(h_L . u)_clean - that baseline, the finding's size on the tested
+    rows (equal to the stored states' value to bf16 noise; to F when every member run is tested). An ablation's frac
+    is effect / F_clean, compared with the direct frac for the disagree flag. Saves and returns the updated result."""
+    if not 1 <= top <= ABLATION_MAX_TOP:
+        raise ValueError(f"top must be 1 to {ABLATION_MAX_TOP}, not {top}")
+    result = load(store, eid, finding.key())
+    means = component_means(store, eid, finding.key())
+    if result is None or means is None:
+        raise FindingError("Run direct contribution first.")
+    L = finding.layer
+    u, _ = finding_size(ds, store, members, L)
+    rm, mem, base = _ablation_rows(ds, members, result, max_runs)
+    h = ds.layer(L)
+    base_proj = float(h[base].mean(0, dtype=np.float64) @ u)
+    comps = result["components"]
+    tested = [c for c in comps if c["kind"] != "embedding"][:top]
+    tested_nodes = [Node.parse(c["key"]) for c in tested]
+    t = ds.tokens
+    in_mem = np.zeros(len(t), bool)
+    in_mem[mem] = True
+    u_t = torch.tensor(u, dtype=torch.float32, device=rt.dev)
+    rows = [{}] + [{n: (torch.from_numpy(means[n.key()]).to(rt.dev), 0.0)} for n in tested_nodes]
+    sums = torch.zeros(len(rows), dtype=torch.float64, device=rt.dev)
+    got = {}
+
+    def grab(mod, args, out):
+        got["h"] = out[0] if isinstance(out, tuple) else out
+
+    with rt.lock, torch.inference_mode():
+        for i, run in enumerate(rm):
+            r_rows = np.flatnonzero(t.run == run)
+            r_rows = r_rows[np.argsort(t.pos[r_rows], kind="stable")]
+            ids = run_ids(ds, store, int(run))
+            handle = rt.layers[L - 1].register_forward_hook(grab)
+            try:
+                forward(rt, ids, rows, positions=[len(ids) - 1])
+            finally:
+                handle.remove()
+            x = got.pop("h")
+            if x.shape[:2] != (len(rows), len(ids)):
+                raise RuntimeError(f"residual at layer {L} has shape {tuple(x.shape)}, expected "
+                                   f"({len(rows)}, {len(ids)}, d)")
+            mm = torch.from_numpy(in_mem[r_rows]).to(rt.dev)
+            sums += (x[:, mm].float() @ u_t).double().sum(1)
+            del x
+            progress(i + 1, len(rm))
+    proj = (sums / len(mem)).cpu().numpy()  # members' mean h_L . u per row: clean, then each ablated node
+    F_clean = float(proj[0] - base_proj)
+    for c in comps:
+        c["ablation"] = None
+    for c, p in zip(tested, proj[1:]):
+        effect = float(proj[0] - p)
+        frac = effect / F_clean
+        c["ablation"] = {"effect": effect, "frac": frac, "disagree": disagree(c["frac"], frac)}
+    result.pop("finding", None)
+    result.update(F_clean=F_clean, ablation_top=top, ablation_runs=len(rm), ablation_members_used=len(mem),
+                  ablation_skipped=[EMBEDDING])
+    save(store, eid, finding, result)
+    return {"finding": finding.to_dict(), **result}

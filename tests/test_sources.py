@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 
 from latent_views.dataset import Dataset
-from latent_views.sources import (Finding, FindingError, finding_size, load, resolve, run_ids, sample_rows, save,
-                                  select_runs, spans_hash)
+from latent_views.sources import (Finding, FindingError, disagree, finding_size, load, resolve, run_ids,
+                                  sample_rows, save, select_runs, spans_hash)
 
 
 def test_resolve_set_and_label(synthetic_store):
@@ -183,3 +183,9 @@ def test_sample_rows_baseline_is_representative(make_experiment, tmp_path):
     assert abs(F - F_all) < 0.1 * abs(F_all), (F, F_all)
     rm2, rb2, *_ = sample_rows(ds, m, cap=10, baseline_cap=60)
     assert np.array_equal(rm, rm2) and np.array_equal(rb, rb2)  # seeded
+
+
+def test_disagree_flag():
+    """Direct and ablation fractions disagree when they differ by more than half of the larger one."""
+    assert disagree(0.4, 0.1) and disagree(0.1, 0.4) and disagree(0.3, -0.3)
+    assert not disagree(0.4, 0.3) and not disagree(-0.4, -0.3) and not disagree(0.0, 0.0)
