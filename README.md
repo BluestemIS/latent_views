@@ -38,7 +38,8 @@ what those tools do.
 
 ## Requirements
 
-- An NVIDIA GPU with CUDA. Everything here was measured on an RTX 5070 Ti (16 GB); the 2B model takes about 4.5 GB.
+- An NVIDIA GPU with CUDA. Everything here was measured on an RTX 5070 Ti (16 GB). With the 2B model the server holds about 3.9 GB of GPU
+  memory idle and peaked at 4.7 GB during the persona capture.
 - Python 3.13 or later and [uv](https://docs.astral.sh/uv/).
 - The `llm_tools` checkout next to this one (`../llm_tools`): `llm_common` is a path dependency and pins torch and
   transformers.
@@ -69,12 +70,14 @@ The form offers three built-in experiments; each can be edited (fewer samples, f
   like a pirate." and set B with none, 4 samples each, 64 new tokens. About 11,600 tokens by the estimate, 14,800
   stored, 1.5 GB.
 - **Concept atlas** (atlas): 8 groups of 20 items (animals, countries, cities, emotions, numbers, foods, tools,
-  programming languages), "Write a short paragraph about {item}.", 1 sample, 64 new tokens. About 13,300 tokens,
-  1.3 GB.
+  programming languages), "Write a short paragraph about {item}.", 1 sample, 64 new tokens. The one run here
+  stored 13,314 tokens, 1.3 GB.
 - **Mode discovery** (discovery): 106 topic seeds continued as raw text with no chat template (listed twice), and
   100 chat requests in 10 kinds (factual, unanswerable, ambiguous, should-refuse, opinion, step-by-step, casual,
-  creative, correct-the-user, multi-part), 2 samples each, 128 new tokens. About 85,000 tokens and 8.7 GB by the
-  estimate. With 1 sample and 64 new tokens it is 23,000 tokens and 2.4 GB.
+  creative, correct-the-user, multi-part), 2 samples each, 128 new tokens. The form estimates 84,680 tokens and
+  8.7 GB, more than the design's ~77,000 tokens and 7.5 GB (the topic seeds are listed twice). The true size is
+  higher still, because the estimate leaves out the chat template (the persona starter came out 28% over): roughly
+  11 GB if the persona ratio holds. With 1 sample and 64 new tokens it stored 23,072 tokens, 2.4 GB.
 
 Discovery runs on its own after a discovery experiment's capture (k = 8, 16 and 32). It can also be run on any
 finished experiment from the Discovery tab. A cluster's "nearest atlas groups" come from the newest finished atlas
@@ -112,7 +115,7 @@ hide separation that is.
   readout gives the held-out accuracy of a linear classifier in the **full** space, split by prompt (by item for an
   atlas) so a run's tokens are never on both sides, and the same score with shuffled labels as a control. Trust a
   gap between the score and its control, not a gap on the screen. With few prompts per set (per-run mode, small
-  atlases) the control itself wanders (0.40–0.61 in the atlas below).
+  atlases) the control itself wanders (0.40–0.63 per run in the atlas below).
 - **High separability can be shallow.** If the two sets use different words, the embedding layer (L0) already
   separates them. Compare a layer against L0 before reading meaning into it.
 - **Only stable clusters are findings.** k-means always returns k clusters. A cluster is listed only if it is
@@ -132,11 +135,11 @@ Separability of set A (pirate) against B, per token, logistic regression held ou
 | readout | L0 | L1 | L2 | L3 | L6 | L9 | L12 | L14–L24 |
 |---|---|---|---|---|---|---|---|---|
 | accuracy | 0.71 | 0.94 | 0.98 | 0.99 | 0.99 | 1.00 | 1.00 | 1.00 |
-| control | 0.50 | 0.50 | 0.51 | 0.51 | 0.51 | 0.50 | 0.49 | 0.49–0.51 |
+| control | 0.50 | 0.50 | 0.51 | 0.51 | 0.51 | 0.50 | 0.49 | 0.48–0.51 |
 
 - Separability passes 0.9 at **layer 1** (0.94, control 0.50) and stays at 0.99–1.00 from layer 3 to the end.
 - Per run (the mean of a run's tokens, difference of means, 160 runs) it is already 0.98 at the embedding and 1.00
-  from layer 3. The pirate text uses different words ("Arr", "matey", "reckon"), so a large part of this is
+  from layer 3. The pirate text uses different words ("tricorne", "shiver", "reckon"), so a large part of this is
   vocabulary; the deeper layers add little a token-level classifier can measure.
 - The three map axes explain 14% of the variance at layer 12; in the picture the two sets sit side by side with
   some overlap, while the full-space score is 1.00.
@@ -144,9 +147,10 @@ Separability of set A (pirate) against B, per token, logistic regression held ou
   0.69 at L24 averaged over positions. Within a layer it is largest at the first generated token (1.19 at L12)
   and falls to about 0.5 by position 10: the condition shows most at the opening of the answer.
 
-**Concept atlas** (160 runs, 1 sample each, from an earlier run). Per token, every group separates from the rest at
-0.91–0.97 by layer 4 (0.65–0.69 at L0) and stays there. Per run, countries and cities stay at 0.92 at every layer
-while the other groups reach 0.97–1.00: the two place groups are the ones the model keeps closest.
+**Concept atlas** (160 runs, 1 sample each; captured earlier the same day, before this run, so no timings). Per
+token, every group separates from the rest at 0.65–0.69 at L0, 0.91–0.97 at L4 and 0.96–1.00 from L6 to L14, then
+eases to 0.93–0.99 at L24. Per run, countries stay at 0.88–0.93 and cities at 0.92–0.93 at every layer, while the
+other groups reach 0.97–1.00 by L4: the two place groups are the ones the model keeps closest.
 
 **Mode discovery, reduced** (1 sample, 64 new tokens: 312 runs, 23,072 tokens stored, 19,468 generated, 2.4 GB).
 Capture took 16 s, analysis 100 s (11 sets, one-vs-rest at every layer) and discovery at k = 8, 16 and 32 for all
@@ -155,25 +159,32 @@ Capture took 16 s, analysis 100 s (11 sets, one-vs-rest at every layer) and disc
 - **Stable clusters per layer at k = 16:** between 2 and 9 (L0 8, L6 9, L12 3, L13 2, L18 7, L24 5); 146 over all
   layers. At k = 8: 2–7 per layer; at k = 32: 8–19.
 - **Topic or mode:** at k = 16, 123 stable clusters are tagged mode, 23 mixed and none topic; at k = 32, 2 are
-  topic. With 64 tokens per run a cluster of about 1,000 tokens must come from at least 16 runs, so the spread
-  over prompts is high by construction: at this size the tag mostly says "big cluster", and topic clusters only
-  appear at larger k or with longer runs.
+  topic. **For a run this short the tag is close to uninformative.** With 64 tokens per run a cluster of about
+  1,000 tokens must come from at least 16 runs, so its spread over prompts is high by construction: the tag mostly
+  says "big cluster". Topic clusters only appear at larger k or with longer runs.
 - **What the clusters are, at layer 12 and 14 (k = 16):** mostly token kinds and text formats, not subject matter.
   - *Code* (L12 cluster 4, 1,411 tokens, stability 0.88, mixed, 28 prompts, 100% topic seeds): ` return`,
     ` VARCHAR`, ` self`, ` print`, `);`, ` def`; passages such as `router.post('/register', …)` and
-    `#include <stdio.h>`. It is present at every middle layer.
+    `#include <stdio.h>`. A cluster like it (` return`, ` def` or ` self` among its top tokens) is stable at
+    every layer from L6 to L24, and at L4.
   - *Chat format leaking into raw text* (L12 cluster 10, 955 tokens, stability 0.73, mode, 108 prompts, 88% topic
     seeds): `<think>`, `alyze`, ` Request`, ` Process`, `Thinking`. Continuing raw openings such as "In 1848,",
     the model often writes an empty `<think></think>` block and starts a "Thinking Process: Analyze the Request"
     passage, as if it were answering a chat turn.
-  - *Function words and sentence ends:* clusters of ` the`/`The`/` a` (L12 cluster 12, L14 cluster 6) and of `.`,
-    `?`, `."`, `。` (L14 cluster 9), spread over 100–170 prompts.
+  - *Function words and sentence ends:* clusters of ` the`/`The` (L12 cluster 12, 900 tokens, 168 prompts; L14
+    cluster 6, 1,196 tokens, 170 prompts) and of `.`, `?"`, `."`, `。` (L14 cluster 9, 1,118 tokens, 101 prompts).
+  - The top-token lists rank by lift (share in the cluster against share overall). Every token seen only inside
+    the cluster gets the same, maximal lift (×13.8 for all of the code cluster's top tokens), so the lists are
+    ties among tokens seen 3–10 times, ordered by count.
 - **Modes from the chat sets show up deeper and at larger k.** The 10 chat kinds are 3% of the tokens each, but at
   k = 32 the *casual* requests make up 33–54% of a stable cluster at layers 6–20 (` 'd`, ` Could`, ` else`,
-  ` If`, ` happy`: offers to help further, "Is there anything else you'd…"), and the *creative* requests 43–56%
+  ` If`, ` happy`; nearest passages such as "If you ever have another question or need assistance with
+  something else" and "Is there anything specific you'd like to chat about"), and the *creative* requests 43–56%
   of one at layers 14–23 (` asked`, ` stared`, ` silent`, ` wind`, ` dragon`: narrative prose).
-- **Nearest atlas groups are not informative here:** almost every cluster's three nearest groups are foods,
-  animals and tools or cities, at similar distances (0.34–0.53); the code cluster has programming languages second.
+- **Nearest atlas groups are not informative here:** for the five clusters above, the nearest groups are foods,
+  animals and cities at 0.42–0.53, close together; the code cluster has programming languages only second (0.42,
+  tied with foods). Over all layers at k = 16 the nearest group is spread over every atlas group (numbers 38
+  times, animals 30, foods 30, …) at distances 0.25–1.00.
 - Per-set separability (one-vs-rest, per token) peaks in the middle layers: casual 0.95 (L15), step-by-step and
   creative 0.92, opinion 0.90, factual 0.83, multi-part 0.66 (L11), all with controls of 0.48–0.51.
 
