@@ -112,9 +112,10 @@ experiment on the same model in the same data directory.
 ## UMAP map
 
 The map's **PCA / UMAP** switch lays the same points out with UMAP, which keeps neighbours together instead of
-distances. It needs NVIDIA RAPIDS cuML, an optional extra that comes from NVIDIA's package index and is a few GB:
+distances. It needs NVIDIA RAPIDS cuML (Linux only, a few GB from NVIDIA's package index). It is in the `umap`
+dependency group, which is installed by default: `uv sync` and `uv run` keep it. To leave it out:
 
-    uv sync --extra umap
+    uv sync --no-group umap
 
 Without it the UMAP button is disabled (its tooltip says so); an experiment whose layouts were computed elsewhere
 can still show them. Layouts are computed automatically at the end of a capture or replay when cuML is installed.

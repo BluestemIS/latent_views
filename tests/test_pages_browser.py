@@ -1365,7 +1365,7 @@ def test_models_tab(browser, app_with_discovery, make_experiment):
 
 UMAP_NOTE = ("UMAP keeps neighbours, not distances: the space between groups means nothing. "
              "Positions carry over from layer to layer, so movement is change.")
-UMAP_INSTALL = "UMAP needs the umap extra: uv sync --extra umap"
+UMAP_INSTALL = "UMAP needs cuML (the umap dependency group): run uv sync, then restart the server"
 
 
 @pytest.fixture

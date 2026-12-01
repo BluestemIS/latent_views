@@ -674,7 +674,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     def run_umap(eid: str):
         known(eid)
         if not umap_layout.available():
-            raise HTTPException(400, "UMAP needs the umap extra: uv sync --extra umap")
+            raise HTTPException(400, "UMAP needs cuML (the umap dependency group): run uv sync, then restart the server")
         dataset(eid)
         try:
             jobs.start_umap(eid)

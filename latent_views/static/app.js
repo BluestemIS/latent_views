@@ -624,7 +624,7 @@ function drawCurve() {
 
 let umapSeen = false, umapIdle = 0, umapErr = ''; // the layout job started here: seen running, idle polls since
 const UMAP_MIN = 16; // points a mode needs for a layout (as the server's)
-const UMAP_INSTALL = 'UMAP needs the umap extra: uv sync --extra umap';
+const UMAP_INSTALL = 'UMAP needs cuML (the umap dependency group): run uv sync, then restart the server';
 
 // UMAP can be shown when cuML is installed or the experiment already has a layout
 const umapUsable = () => Boolean(S.info?.umap || (S.detail && Object.values(S.detail.umap || {}).some(Boolean)));

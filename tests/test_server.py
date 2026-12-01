@@ -1276,7 +1276,7 @@ def test_post_umap_without_cuml_400(client, eid, monkeypatch):
     from latent_views import umap_layout
     monkeypatch.setattr(umap_layout, "available", lambda: False)
     r = client.post(f"/api/experiments/{eid}/umap")
-    assert r.status_code == 400 and r.json()["detail"] == "UMAP needs the umap extra: uv sync --extra umap"
+    assert r.status_code == 400 and r.json()["detail"] == "UMAP needs cuML (the umap dependency group): run uv sync, then restart the server"
     assert client.post("/api/experiments/nope/umap").status_code == 404
 
 
