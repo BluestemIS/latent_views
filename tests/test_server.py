@@ -1360,3 +1360,68 @@ def test_view_umap_regions_centroids_from_layout(tmp_path, make_experiment, fake
             assert r["centroid"] == pytest.approx(xyz[names == name].mean(0), abs=1e-4)
             assert r["centroid"] != pytest.approx(pca["regions"][name]["centroid"])
             assert r["others"] == pca["regions"][name]["others"] and r["spread"] == pca["regions"][name]["spread"]
+
+
+def test_anomalies_missing_then_computed(client, eid):
+    r = client.get(f"/api/experiments/{eid}/anomalies").json()
+    assert r["b_status"] == "missing" and r["spans"] == []
+    assert client.post(f"/api/experiments/{eid}/anomalies", json={"what": "b"}).status_code == 200
+    wait_idle(client)
+    r = client.get(f"/api/experiments/{eid}/anomalies").json()
+    assert r["b_status"] == "ok" and r["c_status"] == "missing" and "overlap" in r["header"]
+
+
+@pytest.mark.parametrize("q", ["percentile=0", "percentile=100", "limit=0", "limit=1001", "sort=zz"])
+def test_anomalies_bad_params(client, eid, q):
+    r = client.get(f"/api/experiments/{eid}/anomalies?{q}")
+    assert r.status_code == 400 and str(r.json()["detail"]).endswith(".")
+
+
+def test_anomaly_post_bad_what(client, eid):
+    assert client.post(f"/api/experiments/{eid}/anomalies", json={"what": "x"}).status_code == 400
+
+
+def test_anomaly_c_refused_for_other_model(setup):
+    _, store, eid = setup
+    other = SimpleNamespace(**{**vars(stub_rt()), "name": "other/model"})
+    client = TestClient(server.make_app(other, store))
+    assert client.post(f"/api/experiments/{eid}/anomalies", json={"what": "c"}).status_code == 409
+
+
+def test_job_runs_b_after_capture(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture())
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec()).json()["id"]
+    s = wait_idle(client)
+    assert s["error"] is None
+    assert (store.cache_dir(eid) / "anomaly-b.npz").exists()
+
+
+def test_anomaly_failure_keeps_done_and_umap_runs(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs_mod, "capture_experiment", fake_capture())
+    monkeypatch.setattr(jobs_mod, "score_b", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    seen = []
+    monkeypatch.setattr(jobs_mod.umap_layout, "available", lambda: True)
+    monkeypatch.setattr(jobs_mod.umap_layout, "compute_layouts", lambda *a, **k: seen.append(1))
+    store = Store(tmp_path / "d")
+    client = TestClient(server.make_app(stub_rt(), store))
+    eid = client.post("/api/experiments", json=small_spec()).json()["id"]
+    s = wait_idle(client)
+    assert s["error"] == "Anomaly scoring failed: boom" and seen
+    assert client.get(f"/api/experiments/{eid}").json()["meta"]["status"] == "done"
+
+
+def test_span_detail(client, eid):
+    url = f"/api/experiments/{eid}/anomalies/span"
+    assert client.get(url, params={"run": 0, "start": 0, "end": 1}).status_code == 404  # B not computed
+    client.post(f"/api/experiments/{eid}/anomalies", json={"what": "b"})
+    wait_idle(client)
+    runs = client.get(f"/api/experiments/{eid}").json()["runs"]
+    r = client.get(url, params={"run": 0, "start": 3, "end": 4})
+    assert r.status_code == 200, r.text
+    assert len(r.json()["tokens"]) == 2
+    for p in ({"run": 0, "start": 0, "end": 999}, {"run": 0, "start": 3, "end": 2}, {"run": 0, "start": -1, "end": 1},
+              {"run": 999, "start": 0, "end": 1}):
+        r = client.get(url, params=p)
+        assert r.status_code == 400 and str(r.json()["detail"]).endswith(".")

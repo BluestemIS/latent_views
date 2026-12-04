@@ -27,6 +27,9 @@ from llm_common.runtime import DEFAULT_MODEL, MODELS
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from latent_views import comparison, similarity, sources
+from latent_views.anomaly import load_b
+from latent_views.anomaly_spans import SORTS, span_detail, span_list
+from latent_views.depth_profile import load_c
 from latent_views.analysis import direction, divergence, label_scores, layer_view, load_view, save_view
 from latent_views.capture import REPLACEMENT, d_model, n_points, token_texts
 from latent_views.dataset import Dataset, DatasetError
@@ -689,6 +692,64 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             model = store.spec(sid).model
             if model != rt.name:
                 raise HTTPException(409, f"This experiment was captured with {model}; the server runs {rt.name}.")
+
+    @app.post("/api/experiments/{eid}/anomalies")
+    def run_anomalies(eid: str, body: dict = Body(...)):
+        known(eid)
+        what = body.get("what")
+        if what not in ("b", "c"):
+            raise HTTPException(400, f"what is b or c (got '{what}').")
+        ds = dataset(eid)
+        if what == "c":
+            same_model(ds)
+        try:
+            jobs.start_anomaly(eid, what)
+        except JobBusy as e:
+            raise HTTPException(409, str(e))
+        return jobs.status()
+
+    def check_percentile(percentile: float) -> None:
+        if not 0 < percentile < 100:
+            raise HTTPException(400, f"percentile must be above 0 and below 100 (got {percentile}).")
+
+    @app.get("/api/experiments/{eid}/anomalies")
+    def get_anomalies(eid: str, percentile: float = 99.0, sort: str = "b", limit: int = 100):
+        known(eid)
+        check_percentile(percentile)
+        if sort not in SORTS:
+            raise HTTPException(400, f"sort is one of {', '.join(SORTS)} (got '{sort}').")
+        if not 1 <= limit <= 1000:
+            raise HTTPException(400, f"limit must be between 1 and 1000 (got {limit}).")
+        ds = dataset(eid)
+        b_status, b = load_b(store, eid, ds)
+        c_status, c = load_c(store, eid, ds, rt)
+        if c_status != "ok":
+            c = None
+        if b_status != "ok":
+            return {"b_status": b_status, "c_status": c_status, "header": {}, "spans": []}
+        try:
+            out = span_list(ds, b, c, percentile, sort, limit)
+        except ValueError as e:
+            raise HTTPException(400, f"{e}.")
+        return jsonable({"b_status": b_status, "c_status": c_status, **out})
+
+    @app.get("/api/experiments/{eid}/anomalies/span")
+    def get_anomaly_span(eid: str, run: int, start: int, end: int, percentile: float = 99.0):
+        known(eid)
+        check_percentile(percentile)
+        ds = dataset(eid)
+        b_status, b = load_b(store, eid, ds)
+        if b_status != "ok":
+            raise HTTPException(404, "Anomaly scores are not computed for this experiment.")
+        n = int((ds.tokens.run == run).sum())
+        if n == 0:
+            raise HTTPException(400, f"There is no run {run}.")
+        if not 0 <= start <= end < n:
+            raise HTTPException(400, f"The span must satisfy 0 <= start <= end < {n} (the length of run {run}).")
+        c_status, c = load_c(store, eid, ds, rt)
+        if c_status != "ok":
+            c = None
+        return jsonable(span_detail(ds, b, c, run, start, end, lambda i: rt.tok.decode([int(i)]), percentile))
 
     def sources_key(key: str) -> str:
         if not SOURCES_KEY.match(key):

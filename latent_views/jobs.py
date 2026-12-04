@@ -16,16 +16,19 @@ import numpy as np
 
 from latent_views import sources, umap_layout
 from latent_views.analysis import analyse
+from latent_views.anomaly import save_b, score_b
 from latent_views.capture import capture_experiment, d_model, n_points
 from latent_views.dataset import Dataset
+from latent_views.depth_profile import Lens, save_c, score_c
 from latent_views.discovery import discover
 from latent_views.replay import replay_experiment, replay_spec
 from latent_views.store import ExperimentSpec, Store
 
-Stage = Literal["capture", "analysis", "discovery", "umap", "sources"]
+Stage = Literal["capture", "analysis", "discovery", "umap", "sources", "anomaly"]
 DEFAULT_KS = (8, 16, 32)
 DISCOVERY_FAILED = "Discovery failed: "
 UMAP_FAILED = "UMAP failed: "
+ANOMALY_FAILED = "Anomaly scoring failed: "
 
 
 class JobBusy(Exception):
@@ -101,6 +104,15 @@ class Jobs:
             spec = self.store.spec(eid)
             self._launch(eid, spec, "sources", lambda: self._sources(eid, finding, members, what, top))
 
+    def start_anomaly(self, eid: str, what: Literal["b", "c"]) -> None:
+        """Score a done experiment's tokens: B (no model) or C (depth profiles through the lens, which runs the model)."""
+        if what not in ("b", "c"):
+            raise ValueError(f"what is b or c, not {what!r}")
+        with self._guard:
+            self._check_idle()
+            spec = self.store.spec(eid)
+            self._launch(eid, spec, "anomaly", lambda: self._anomaly(eid, what))
+
     def delete(self, eid: str) -> None:
         """Delete an experiment unless the running job uses it (raises JobBusy) or another experiment pools it
         (raises Pooled, naming them); the checks and the delete are one step, so a job cannot start on it in
@@ -172,6 +184,10 @@ class Jobs:
                 self._run_discovery(eid, ds, "token", DEFAULT_KS)
             except Exception as e:  # the map is usable without discovery: still lay it out
                 failure = e
+        try:
+            self._anomaly_b(eid, ds)
+        except Exception as e:
+            failure = failure or e
         if umap_layout.available():
             try:
                 self._umap(eid, ds)
@@ -179,6 +195,21 @@ class Jobs:
                 failure = failure or e
         if failure is not None:
             raise failure
+
+    def _anomaly_b(self, eid: str, ds: Dataset) -> None:
+        """B scores of a done experiment. A failure keeps it `done` and only reaches the job status."""
+        try:
+            save_b(self.store, eid, score_b(ds, self._stage("anomaly")), ds)
+        except Exception as e:
+            raise RuntimeError(f"{ANOMALY_FAILED}{str(e) or type(e).__name__}") from e
+
+    def _anomaly(self, eid: str, what: Literal["b", "c"]) -> None:
+        ds = Dataset.open(self.store, eid)
+        if what == "b":
+            self._anomaly_b(eid, ds)
+        else:
+            lens = Lens.load(self.rt)
+            save_c(self.store, eid, score_c(self.rt, ds, lens, self._stage("anomaly")), ds, self.rt, lens)
 
     def _umap(self, eid: str, ds: Dataset) -> None:
         """UMAP layouts of a done experiment. A failure keeps it `done` and only reaches the job status."""
