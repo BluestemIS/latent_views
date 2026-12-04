@@ -1,6 +1,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from latent_views.anomaly import load_b, save_b, score_b
 from latent_views.dataset import Dataset
@@ -15,8 +16,24 @@ def _shift_state(store, eid, row, from_point, vec):
         m.flush()
 
 
-def test_moved_occurrence_ranks_top(tmp_path, make_experiment):
-    store = Store(tmp_path); eid, _ = make_experiment(store, offset=0.0, samples=2, n_gen=6)
+def _type_component(store, eid, scale=1.0, seed=0):
+    """Give each token type a fixed random vector, added to every row of that type at every readout point, so
+    occurrences of a type cohere (the fixture's states are otherwise prompt mean + noise, with nothing per type)."""
+    meta = store.meta(eid); n, d = meta["n_tokens"], meta["d_model"]
+    ids = store.tokens(eid).token_id
+    rng = np.random.default_rng(seed)
+    vecs = {int(t): rng.normal(size=d) * scale for t in np.unique(ids)}
+    add = np.stack([vecs[int(t)] for t in ids])
+    for k in range(meta["n_points"]):
+        m = np.memmap(store.root / eid / "states" / f"L{k}.bin", np.float16, "r+", shape=(n, d))
+        m[:] = (m.astype(np.float32) + add).astype(np.float16)
+        m.flush()
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_moved_occurrence_ranks_top(tmp_path, make_experiment, seed):
+    store = Store(tmp_path); eid, _ = make_experiment(store, offset=0.0, samples=2, n_gen=6, seed=seed)
+    _type_component(store, eid, seed=seed)
     t = Dataset.open(store, eid).tokens
     row = int(np.flatnonzero((t.run == 3) & (t.pos == 5))[0])
     _shift_state(store, eid, row, from_point=2, vec=np.full(16, 3.0))
@@ -28,6 +45,7 @@ def test_moved_occurrence_ranks_top(tmp_path, make_experiment):
 
 def test_loop_not_self_normalising(tmp_path, make_experiment):
     store = Store(tmp_path); eid, _ = make_experiment(store, offset=0.0, samples=2, n_gen=6, sets={"A": [f"q{i}" for i in range(4)]})
+    _type_component(store, eid)
     t = Dataset.open(store, eid).tokens
     loop = np.flatnonzero((t.run == 0) & ~t.is_prompt)
     for r in loop: _shift_state(store, eid, int(r), from_point=1, vec=np.full(16, 2.0))

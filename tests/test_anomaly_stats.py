@@ -85,3 +85,20 @@ def test_mutual_rare_pair_shares_one_key():
     k = stat_keys(types, units, vecs)
     assert k.key[0] == k.key[3] and k.key[0] != k.key[6] and k.borrowed[:6].all()
     assert (k.count[:6] == 5).all()
+
+
+def test_loo_means_sparse_pairs_at_scale():
+    # dense (key, unit) sums would need 50_000 * 2_000 * 16 * 4 bytes = 6.4 GB
+    rng = np.random.default_rng(0)
+    n = 100_000
+    keys = rng.integers(0, 50_000, n); units = rng.integers(0, 2_000, n)
+    ref = rng.random(n) < 0.8
+    X = torch.from_numpy(rng.normal(size=(n, 16)).astype(np.float32))
+    mean, ok = loo_means(X, keys, units, ref)
+    for i in rng.choice(n, 200, replace=False):
+        sel = ref & (keys == keys[i]) & (units != units[i])
+        assert ok[i] == sel.any()
+        if sel.any():
+            np.testing.assert_allclose(mean[i].numpy(), X[torch.from_numpy(sel)].mean(0).numpy(), atol=1e-5)
+        else:
+            assert torch.isnan(mean[i]).all()

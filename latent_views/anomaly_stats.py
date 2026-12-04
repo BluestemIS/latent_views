@@ -88,8 +88,9 @@ def stat_keys(types: np.ndarray, units: np.ndarray, type_vecs: dict[int, np.ndar
     _, uinv = np.unique(units, return_inverse=True)
     nk, nu = int(kinv.max(initial=-1)) + 1, int(uinv.max(initial=-1)) + 1
     per_key = np.bincount(kinv[ref], minlength=nk)
-    per_pair = np.bincount(kinv[ref] * nu + uinv[ref], minlength=nk * nu)
-    count = per_key[kinv] - per_pair[kinv * nu + uinv]
+    _, pinv = np.unique(kinv * nu + uinv, return_inverse=True)
+    per_pair = np.bincount(pinv[ref], minlength=int(pinv.max(initial=-1)) + 1)
+    count = per_key[kinv] - per_pair[pinv]
     return StatKeys(key, borrowed, count.astype(np.int64))
 
 
@@ -106,14 +107,16 @@ def loo_means(X: torch.Tensor, keys: np.ndarray, units: np.ndarray,
     ref = np.asarray(ref, bool)
     flat = X.reshape(len(X), -1)
     k = torch.from_numpy(kinv).to(dev)
-    p = torch.from_numpy(kinv * nu + uinv).to(dev)
+    pair_ids, pinv = np.unique(kinv * nu + uinv, return_inverse=True)  # only (key, unit) pairs that occur
+    npair = len(pair_ids)
+    p = torch.from_numpy(pinv).to(dev)
     r = torch.from_numpy(np.flatnonzero(ref)).to(dev)
     xr = flat[r]
     key_sum = torch.zeros(nk, flat.shape[1], dtype=flat.dtype, device=dev).index_add_(0, k[r], xr)
-    pair_sum = torch.zeros(nk * nu, flat.shape[1], dtype=flat.dtype, device=dev).index_add_(0, p[r], xr)
+    pair_sum = torch.zeros(npair, flat.shape[1], dtype=flat.dtype, device=dev).index_add_(0, p[r], xr)
     ones = torch.ones(len(r), dtype=flat.dtype, device=dev)
     key_n = torch.zeros(nk, dtype=flat.dtype, device=dev).index_add_(0, k[r], ones)
-    pair_n = torch.zeros(nk * nu, dtype=flat.dtype, device=dev).index_add_(0, p[r], ones)
+    pair_n = torch.zeros(npair, dtype=flat.dtype, device=dev).index_add_(0, p[r], ones)
     den = key_n[k] - pair_n[p]
     ok = den > 0
     mean = (key_sum[k] - pair_sum[p]) / den.clamp(min=1).unsqueeze(1)
