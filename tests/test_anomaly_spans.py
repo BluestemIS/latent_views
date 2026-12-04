@@ -143,3 +143,39 @@ def test_span_detail(tmp_path, make_experiment):
     d = span_detail(ds, b, _c(ds), 0, 4, 5, lambda i: f"w{i}", percentile=99.9)
     assert d["tokens"][0]["top1"] == ["w5"] * ds.n_points and len(d["tokens"][0]["step"]) == ds.n_points - 1
     json.dumps(d)
+
+
+def test_split_half_matching_is_one_to_one(tmp_path, make_experiment):
+    _, _, ds = _ds(tmp_path, make_experiment, n_gen=12, samples=1)
+    gen = np.flatnonzero(ds.generated())
+    t = ds.tokens
+    def vec(pos_vals):
+        v = np.full(len(gen), 0.1, np.float32)
+        for pos, x in pos_vals.items():
+            v[(t.run[gen] == 0) & (t.pos[gen] == pos)] = x
+        return v
+    # h1: three spans (4, 7, 14); h2: a long span 4..8 and a separate one at 11. Many-to-one would give 1.0.
+    h1 = vec({4: 9, 7: 9, 14: 9})
+    h2 = vec({**{p: 9 for p in range(4, 9)}, 11: 9})
+    ov, _ = split_half(ds, _b(ds, peak_h1=h1, peak_h2=h2))
+    assert ov == 0.5
+    h3 = vec({4: 9, 7: 9, 10: 9})
+    h4 = vec({4: 9, 5: 9, 6: 9})  # one span 4..6 overlapping only the first of three
+    ov, _ = split_half(ds, _b(ds, peak_h1=h3, peak_h2=h4))
+    assert ov == 1.0
+
+
+def test_split_half_one_empty_is_zero_both_empty_unknown(tmp_path, make_experiment):
+    _, _, ds = _ds(tmp_path, make_experiment, n_gen=8, samples=1)
+    n = int(ds.generated().sum())
+    nan = np.full(n, np.nan, np.float32)
+    some = np.full(n, 0.1, np.float32); some[3] = 9
+    assert split_half(ds, _b(ds, peak_h1=some, peak_h2=nan))[0] == 0.0
+    ov, rho = split_half(ds, _b(ds, peak_h1=nan, peak_h2=nan.copy()))
+    assert np.isnan(ov) and np.isnan(rho)
+    out = span_list(ds, _b(ds, {(0, 5): 9}, peak_h1=nan, peak_h2=nan.copy()), None, percentile=99.9)
+    h = out["header"]
+    assert out["spans"] and h["overlap"] is None and h["spearman"] is None
+    assert h["agreement_unknown"] is True and h["caution"] is True
+    ok = span_list(ds, _b(ds, {(0, 5): 9}), None, percentile=99.9)["header"]
+    assert ok["agreement_unknown"] is False and ok["caution"] is False

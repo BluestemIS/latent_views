@@ -125,12 +125,21 @@ def split_half(ds: Dataset, b: dict) -> tuple[float, float]:
         lists.append(sp[:TOP_N])
     a, c = lists
     n = min(TOP_N, len(a), len(c))
-    if n == 0:
+    if not a and not c:
         overlap = float("nan")
+    elif n == 0:
+        overlap = 0.0
     else:
-        match = sum(any(x["run"] == y["run"] and x["start"] <= y["end"] and y["start"] <= x["end"] for y in c)
-                    for x in a)
-        overlap = min(match, n) / n
+        short, long_ = (a, c) if len(a) <= len(c) else (c, a)
+        used: set[int] = set()
+        match = 0
+        for x in short:  # one-to-one: each span of the shorter list takes at most one distinct span of the other
+            for j, y in enumerate(long_):
+                if j not in used and x["run"] == y["run"] and x["start"] <= y["end"] and y["start"] <= x["end"]:
+                    used.add(j)
+                    match += 1
+                    break
+        overlap = match / n
     ok = np.isfinite(b["peak_h1"]) & np.isfinite(b["peak_h2"])
     if ok.sum() < 2:
         return overlap, float("nan")
@@ -224,9 +233,11 @@ def span_list(ds: Dataset, b: dict, c: dict | None, percentile: float = 99.0, so
     key = {"b": "b", "c": "c", "surprisal": "surprisal", "loop": "loop"}[sort]
     items.sort(key=lambda it: (it[key] is None, -(it[key] or 0.0), it["run"], it["start"]))
     finite_peak = np.isfinite(peak[ds.generated()]).any()
+    unknown = bool(items) and not math.isfinite(overlap)
     return {"spans": items[:limit],
             "header": {"overlap": _fnum(overlap), "spearman": _fnum(rho),
-                       "caution": bool(math.isfinite(overlap) and overlap < CAUTION),
+                       "caution": bool(unknown or (math.isfinite(overlap) and overlap < CAUTION)),
+                       "agreement_unknown": unknown,
                        "thresholds": {"b": tb, "c": tc}, "lens": c["lens"] if c is not None else None,
                        "n_spans": len(items)},
             "runs": runs,
