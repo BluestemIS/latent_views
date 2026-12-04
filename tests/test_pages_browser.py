@@ -1566,3 +1566,67 @@ def test_umap_job_failure_shown(browser, synthetic_store, fake_umap, monkeypatch
         pg.select_option("#experiment", eid)  # opening an experiment clears the old error
         pg.wait_for_function("document.getElementById('umap-msg').hidden")
     check(browser, app, act)
+
+
+# ---- the Anomalies tab --------------------------------------------------------------------------------------------
+
+def compute_b(store, eid):
+    from latent_views.anomaly import save_b, score_b
+    from latent_views.dataset import Dataset
+    ds = Dataset.open(store, eid)
+    save_b(store, eid, score_b(ds), ds)
+
+
+def test_anomalies_tab(browser, synthetic_store):
+    store, eid, _ = synthetic_store
+    compute_b(store, eid)
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        reset_labels(pg, url, eid)
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.click("#tab-anomalies")
+        tab_active(pg, "anomalies")
+        pg.wait_for_function("document.getElementById('an-status').textContent !== '' || window.__lv.anRows > 0")
+        pg.wait_for_selector("#an-table tbody tr")
+        assert pg.locator("#an-table tbody tr").count() >= 1
+        head = pg.inner_text("#an-head")
+        assert "overlap" in head or "agreement" in head
+        assert "How to read this" in pg.inner_text("#an-note")
+        pg.select_option("#an-percentile", "95")
+        pg.select_option("#an-sort", "surprisal")
+        pg.wait_for_selector("#an-table tbody tr")
+        pg.locator("#an-table tbody tr").first.click()
+        pg.wait_for_selector("#an-detail svg polyline")
+        n = len(pg.evaluate("window.__lv.labels"))
+        pg.click("#an-save")
+        pg.wait_for_function("n => window.__lv.labels.length === n + 1", arg=n)
+        pg.wait_for_selector("#an-detail button:has-text('What produces this?')")
+        pg.click("#an-open")
+        pg.wait_for_function("window.__lv.selected != null")
+        pg.wait_for_function("window.__lv.layer >= 0")
+    check(browser, app, act)
+
+
+def test_anomalies_tab_offers_compute(browser, synthetic_store):
+    store, eid, _ = synthetic_store
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        for f in store.cache_dir(eid).glob("anomaly-b.*"):  # the first width computed it
+            f.unlink()
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.click("#tab-anomalies")
+        tab_active(pg, "anomalies")
+        pg.wait_for_selector("#an-compute-b")
+        assert "Not computed yet" in pg.inner_text("#an-status")
+        seen = []
+        pg.on("request", lambda r: seen.append(r.url) if "/anomalies" in r.url and r.method == "POST" else None)
+        pg.click("#an-compute-b")
+        pg.wait_for_selector("#an-table tbody tr", timeout=20000)
+        assert seen
+    check(browser, app, act)

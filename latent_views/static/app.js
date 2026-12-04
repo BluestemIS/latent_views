@@ -6,6 +6,7 @@ import { createForm, fmtBytes } from './form.js';
 import { createTabs } from './tabs.js';
 import { createSources } from './sources.js';
 import { createSimilarity } from './similarity.js';
+import { createAnomalies } from './anomalies.js';
 import { createModels } from './models.js';
 
 const $ = (s) => document.querySelector(s);
@@ -223,6 +224,7 @@ async function openExperiment(eid) {
   map.highlight([]);
   map.reset();
   sources.experimentOpened(); // first: it hides the Sources tab until it knows this experiment has results
+  anomalies.experimentOpened(); // before tabs: it hides its tab for an experiment that is not done
   similarity.experimentOpened(); // before tabs: it hides its tab for an experiment that is not done
   models.experimentOpened(); // before tabs: it hides its tab until the experiment has a done replay
   tabs.experimentOpened();
@@ -1212,6 +1214,7 @@ const tabs = createTabs({
   sourcesButton: (body, cls) => sources.button(body, cls),
   sourcesShown: () => sources.shown(),
   similarityShown: () => similarity.shown(),
+  anomaliesShown: () => anomalies.shown(),
   modelsShown: () => models.shown(),
   setLayer: (k) => setLayer(k),
   showMap: () => map.resize(),
@@ -1221,6 +1224,10 @@ const sources = createSources({
   show: (name) => tabs.show(name),
 });
 const similarity = createSimilarity({ S, api, el, css, hexRgb, layerName, sourcesButton: (body, cls) => sources.button(body, cls) });
+const anomalies = createAnomalies({
+  S, api, el, svg, layerName, selectRun, saveLabels, pollJob,
+  sourcesButton: (body, cls) => sources.button(body, cls), show: (name) => tabs.show(name), setLayer: (k) => setLayer(k),
+});
 const models = createModels({ S, api, el, show: (name) => tabs.show(name), setLayer: (k) => setLayer(k), setMarked });
 const form = createForm({
   api,
@@ -1253,6 +1260,7 @@ function setLayer(k) {
   tabs.layerChanged();
   sources.layerChanged();
   similarity.layerChanged();
+  anomalies.layerChanged();
   models.layerChanged();
   if (!S.detail || S.detail.meta.status !== 'done') return;
   loadView();

@@ -69,6 +69,8 @@
         title="Which heads and MLPs write a finding: direct contribution, and ablation on demand" hidden>Sources</button>
       <button id="tab-similarity" type="button" role="tab" aria-selected="false" aria-controls="pane-similarity" tabindex="-1"
         title="Which findings point the same way at this layer" hidden>Similarity</button>
+      <button id="tab-anomalies" type="button" role="tab" aria-selected="false" aria-controls="pane-anomalies" tabindex="-1"
+        title="Spans of generated tokens whose internal processing is unusual, ranked" hidden>Anomalies</button>
       <button id="tab-models" type="button" role="tab" aria-selected="false" aria-controls="pane-models" tabindex="-1"
         title="Clusters of this experiment that the model replaying its text does not group" hidden>What the other model does not group</button>
     </div>
@@ -136,6 +138,28 @@
             <ul id="clusters" class="plain"></ul>
           </div>
         </div>
+      </div>
+    </div>
+    <div id="pane-anomalies" class="pane panel" role="tabpanel" aria-labelledby="tab-anomalies" hidden>
+      <div id="anomalies">
+        <div class="an-ctl">
+          <label for="an-percentile" class="small">threshold</label>
+          <select id="an-percentile">
+            <option value="90">p90</option><option value="95">p95</option><option value="99" selected>p99</option>
+            <option value="99.5">p99.5</option><option value="99.9">p99.9</option>
+          </select>
+          <label for="an-sort" class="small">sort</label>
+          <select id="an-sort">
+            <option value="b">B</option><option value="c">C</option><option value="surprisal">surprisal</option>
+            <option value="loop">loop</option>
+          </select>
+        </div>
+        <div id="an-head" class="small"></div>
+        <p id="an-note" class="small muted"></p>
+        <div id="an-status" class="small" aria-live="polite"></div>
+        <div id="an-actions"></div>
+        <div id="an-wrap"><table id="an-table" hidden></table></div>
+        <div id="an-detail"></div>
       </div>
     </div>
     <div id="pane-similarity" class="pane panel" role="tabpanel" aria-labelledby="tab-similarity" hidden>

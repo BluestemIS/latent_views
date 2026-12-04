@@ -41,7 +41,7 @@ export function createTabs(ctx) {
 
   // ---- tabs ----------------------------------------------------------------------------------------------------
 
-  const NAMES = ['map', 'divergence', 'discovery', 'sources', 'similarity', 'models'];
+  const NAMES = ['map', 'divergence', 'discovery', 'sources', 'similarity', 'anomalies', 'models'];
   for (const n of NAMES) $(`#tab-${n}`).addEventListener('click', () => show(n));
   $('#tabs').addEventListener('keydown', (e) => { // arrow keys move between the visible tabs
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
@@ -67,6 +67,7 @@ export function createTabs(ctx) {
     if (name === 'discovery') loadDiscovery();
     if (name === 'sources') ctx.sourcesShown();
     if (name === 'similarity') ctx.similarityShown();
+    if (name === 'anomalies') ctx.anomaliesShown();
     if (name === 'models') ctx.modelsShown();
   }
 
