@@ -990,6 +990,7 @@ function otherCondition(run) {
 }
 
 function selectRun(run, row = null) {
+  clearTimeout(textTimer); // a layer change's delayed re-render has no row: this load replaces it
   S.selected = run;
   S.pinned = otherCondition(run) ?? (S.pinned === run ? null : S.pinned);
   for (const li of document.querySelectorAll('#runs li')) li.classList.toggle('sel', Number(li.dataset.run) === run);

@@ -1606,7 +1606,10 @@ def test_anomalies_tab(browser, synthetic_store):
         pg.wait_for_selector("#an-detail button:has-text('What produces this?')")
         brk = pg.evaluate("window.__lv.anBreak")
         sp = pg.evaluate("window.__lv.anSel")
+        pg.evaluate("v => { const l = document.getElementById('layer'); l.value = v; "  # differs from the break layer
+                    "l.dispatchEvent(new Event('input', {bubbles: true})); }", 0 if brk != 0 else 1)
         pg.click("#an-open")
+        pg.wait_for_timeout(400)  # past the layer change's delayed text reload
         pg.wait_for_function("window.__lv.selected != null")
         pg.wait_for_function("b => window.__lv.layer === b", arg=brk)
         pg.wait_for_function("r => document.querySelector('#text .hl[data-row=\"' + "

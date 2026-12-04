@@ -206,8 +206,8 @@ export function createAnomalies(ctx) {
     open.type = 'button';
     open.addEventListener('click', () => {
       const r = S.runById.get(sp.run);
+      ctx.setLayer(d.break ?? S.layer); // first: the text is then loaded at that layer, with the span highlighted
       ctx.selectRun(sp.run, r ? r.first_row + sp.start : null);
-      ctx.setLayer(d.break ?? S.layer);
     });
     const save = el('button', 'secondary mini', 'Save as label');
     save.id = 'an-save';
