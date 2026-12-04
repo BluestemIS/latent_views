@@ -1604,9 +1604,13 @@ def test_anomalies_tab(browser, synthetic_store):
         pg.click("#an-save")
         pg.wait_for_function("n => window.__lv.labels.length === n + 1", arg=n)
         pg.wait_for_selector("#an-detail button:has-text('What produces this?')")
+        brk = pg.evaluate("window.__lv.anBreak")
+        sp = pg.evaluate("window.__lv.anSel")
         pg.click("#an-open")
         pg.wait_for_function("window.__lv.selected != null")
-        pg.wait_for_function("window.__lv.layer >= 0")
+        pg.wait_for_function("b => window.__lv.layer === b", arg=brk)
+        pg.wait_for_function("r => document.querySelector('#text .hl[data-row=\"' + "
+                             "(window.__lv.runById.get(r.run).first_row + r.start) + '\"]')", arg=sp)
     check(browser, app, act)
 
 
@@ -1629,4 +1633,26 @@ def test_anomalies_tab_offers_compute(browser, synthetic_store):
         pg.click("#an-compute-b")
         pg.wait_for_selector("#an-table tbody tr", timeout=20000)
         assert seen
+    check(browser, app, act)
+
+
+def test_anomalies_b_failure_shown(browser, synthetic_store, monkeypatch):
+    store, eid, _ = synthetic_store
+    from latent_views import jobs
+
+    def boom(ds, progress=None):
+        raise RuntimeError("scoring blew up")
+    monkeypatch.setattr(jobs, "score_b", boom)
+    app = server.make_app(stub_rt(), store)
+
+    def act(pg, url, w):
+        for f in store.cache_dir(eid).glob("anomaly-b.*"):
+            f.unlink()
+        pg.goto(url)
+        pg.select_option("#experiment", eid)
+        view_shown(pg)
+        pg.click("#tab-anomalies")
+        pg.click("#an-compute-b")
+        pg.wait_for_function("document.getElementById('an-actions').textContent.includes('scoring blew up')")
+        assert pg.is_visible("#an-compute-b")
     check(browser, app, act)

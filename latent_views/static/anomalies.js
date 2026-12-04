@@ -27,7 +27,7 @@ const num = (x) => (x == null || !Number.isFinite(x) ? '–' : Math.abs(x) >= 10
 export function createAnomalies(ctx) {
   const { S, api, el, svg, layerName } = ctx;
   const enc = (eid) => encodeURIComponent(eid);
-  const R = { data: null, sel: null, detail: null, saved: null, running: false, cError: '', msg: '' };
+  const R = { data: null, sel: null, detail: null, saved: null, running: false, cError: '', bError: '', msg: '' };
   let seq = 0, detSeq = 0, jobSeq = 0;
 
   const opts = () => `percentile=${encodeURIComponent($('#an-percentile').value)}`;
@@ -36,7 +36,7 @@ export function createAnomalies(ctx) {
     const done = S.detail?.meta?.status === 'done';
     $('#tab-anomalies').hidden = !done;
     ++seq; ++detSeq; ++jobSeq;
-    Object.assign(R, { data: null, sel: null, detail: null, saved: null, running: false, cError: '', msg: '' });
+    Object.assign(R, { data: null, sel: null, detail: null, saved: null, running: false, cError: '', bError: '', msg: '' });
     render();
   }
 
@@ -78,6 +78,7 @@ export function createAnomalies(ctx) {
     const eid = S.eid, my = ++jobSeq;
     R.msg = '';
     if (what === 'c') R.cError = '';
+    else R.bError = '';
     try {
       await api(`api/experiments/${enc(eid)}/anomalies`, { method: 'POST', body: { what } });
     } catch (e) {
@@ -97,7 +98,7 @@ export function createAnomalies(ctx) {
     if (my !== jobSeq || eid !== S.eid) return;
     R.running = false;
     if (what === 'c' && s?.error) R.cError = s.error;
-    if (what === 'b' && s?.error) R.msg = s.error;
+    if (what === 'b' && s?.error) R.bError = s.error;
     await load();
     render();
   }
@@ -166,6 +167,8 @@ export function createAnomalies(ctx) {
   function renderDetail() {
     const box = $('#an-detail'), sp = R.sel, d = R.detail;
     box.replaceChildren();
+    S.anSel = sp; // test hooks: the span shown and its break layer
+    S.anBreak = d && !d.error ? d.break : null;
     if (!sp) return;
     box.append(el('h4', null, `Run ${sp.run}, positions ${sp.start}–${sp.end}: ${vis(sp.text)}`));
     if (!d) { box.append(el('p', 'small muted', 'Loading…')); return; }
@@ -202,7 +205,8 @@ export function createAnomalies(ctx) {
     open.id = 'an-open';
     open.type = 'button';
     open.addEventListener('click', () => {
-      ctx.selectRun(sp.run);
+      const r = S.runById.get(sp.run);
+      ctx.selectRun(sp.run, r ? r.first_row + sp.start : null);
       ctx.setLayer(d.break ?? S.layer);
     });
     const save = el('button', 'secondary mini', 'Save as label');
@@ -287,6 +291,7 @@ export function createAnomalies(ctx) {
     if (d && d.b_status !== 'ok') {
       status.textContent = WHY[d.b_status] ?? d.b_status;
       actions.append(btn('an-compute-b', R.running === 'b' ? 'Computing…' : 'Compute', 'b', R.running));
+      if (R.bError) actions.append(el('span', 'small an-error', `Failed: ${R.bError}`));
     } else if (d) {
       if (d.reason) status.textContent = d.reason;
       else if (!d.spans.length) status.textContent = 'No spans at this threshold.';
