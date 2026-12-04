@@ -108,6 +108,9 @@ experiment on the same model in the same data directory.
   from "What produces this?" next to the finding. See [Sources](#sources).
 - **Similarity:** which findings point the same way at the selected layer, within the experiment or against a second
   one on the same model. See [Similarity](#similarity).
+- **Anomalies:** generated spans whose internal processing is unusual, ranked by deviation from other occurrences
+  of the same token (B) or by an unusual path through depth (C), with the split-half agreement that says how far to
+  trust the list. See [Anomalies](#anomalies).
 
 ## UMAP map
 
@@ -235,6 +238,70 @@ the model: everything comes from the stored states.
 
 Similar directions mean the residual stream moves the same way for both findings at this layer; it does not mean the
 same components produce them.
+
+## Anomalies
+
+Discovery finds what recurs; the Anomalies tab looks for the opposite on purpose: generated tokens whose internal
+processing is unusual, merged into spans and ranked. It has two internal scores, both computed from the stored states
+and both judged against other occurrences of the same token type, so that vocabulary alone does not make a token
+stand out.
+
+- **B, deviation given the token.** At each readout point the states are normalized as for discovery (centred on the
+  column means, rows at unit length). A token's distance is taken to the mean of the other occurrences of its type
+  (prompt and generated), leaving out every occurrence in its own prompt, so a loop that repeats one token cannot set
+  its own baseline. The score is a robust z: (distance − the type's median distance) / (1.4826 × the type's median
+  absolute deviation of distances), with the spread floored at 0.1 × the median spread over all types at that layer.
+  A token's **B** is its largest z over layers 1 and up (at L0 every occurrence of a type is the same embedding), and
+  its **break** the first layer where z reaches the span threshold. B needs no model; it runs after every capture and
+  replay.
+- **C, depth-profile oddity.** Generated token j is described by the states at position j − 1, the decision that
+  produced it. Per readout point: the step ‖h_k+1 − h_k‖ / ‖h_k‖, the norm, and a lens readout (top-1, its
+  probability, the rank of the final top-1, entropy) through the tuned lens from llm_tools when
+  `../llm_tools/cache/<model>/tuned-lens.pt` exists, else the plain logit lens; the header says which. From these:
+  the **settle** layer (the first from which the final top-1 stays top-1), the **flips** of top-1 before settling,
+  and the largest step and norm over layers. Each of the four is a robust z against the deciding token's type (centre:
+  the leave-one-prompt-out mean of that type), and **C** is the largest of them; "why" names which. C runs the model:
+  start it with "Compute depth profiles".
+- **Rare types borrow.** A type with fewer than 10 occurrences left after removing its largest prompt takes its
+  statistics from a pool with its nearest types by embedding (cosine at least 0.5), nearest first, until 10 are
+  reached. The count is then marked **b**. A type with no other occurrence and no close neighbour gets no score ("–").
+- **Spans.** A token joins a span when its B or its C reaches that score's percentile threshold (p99 by default;
+  one control sets both), and members merge across gaps of at most one token. A span's B, C and break are those of
+  its tokens; **by** says which threshold its members crossed.
+
+**Reading the tab.** The header gives the split-half agreement and the lens. Each row is a span: run, text, by, B,
+break, C (why), surprisal, loop (the share of its run's 4-grams that occur more than once), leak (a chat-template
+token in a raw run), count (reference occurrences of the token's type outside its prompt, the smallest in the span;
+**b** for borrowed) and recurs (in how many other samples of the same prompt a span lies within ±8 positions; empty
+with one sample). Selecting a row draws B's z per layer for each token of the span, with the break marked, and the
+last token's lens top-1 per layer. **Open run** shows the run with the span highlighted at the break layer; **Save as
+label** saves it as a hand label, which then offers "What produces this?" (Sources).
+
+Things to keep in mind:
+
+- **A ranking always has a top.** The tab sorts whatever it is given; a span at the top is the least ordinary by this
+  measure, not a finding. Read B and C with the count beside them: a score resting on a handful of occurrences, or on
+  borrowed ones, says as much about the reference as about the token.
+- **Split-half agreement.** The prompts are split into two seeded halves; every generated token is scored twice, once
+  against each half's occurrences only (centre, spread and floor from that half). The headline is the overlap of the
+  two top-100 span lists (one-to-one matches of overlapping spans in the same run, over 100); the Spearman of B over
+  all tokens is shown next to it. Below 0.5, or when it cannot be computed, the tab says to treat spans with
+  caution. The halves are not fully independent: both use the same column-mean centring of the normalized states.
+- **C's count is not shown.** C keys on the type of the deciding token (the one before the span's token), and the
+  count column is the span token's own, so a C score resting on a rare or borrowed deciding token does not show as
+  rare.
+- **Plain and tuned lens** give different settle layers and flips: the plain logit lens reads early layers badly, so
+  with it settle and flips mostly measure when the residual stream becomes readable. C from one lens is not
+  comparable with C from the other.
+- Spread is a median absolute deviation, so a type whose occurrences sit in nearly the same context (many prompts
+  that open the same way) has a tiny spread and turns any other context into a large z. The floor limits this but
+  does not remove it (see the first results).
+- Scores are cached per experiment, so reopening shows the same list. Recomputing B gives the same ranking but not
+  bit-identical numbers (the GPU sums in a different order; differences of about 0.001).
+
+The API: `POST /api/experiments/{id}/anomalies` with `{"what": "b"}` or `{"what": "c"}` starts a job;
+`GET /api/experiments/{id}/anomalies?percentile=&sort=&limit=` returns the spans and header;
+`GET /api/experiments/{id}/anomalies/span?run=&start=&end=` one span's tokens with their depth curves.
 
 ## Comparing models
 
@@ -424,6 +491,78 @@ tested runs).
   of the top 10s have an atlas label), that the same components carry the mode in other prompts or at other layers,
   or that the disagreements at L12 are indirect effects rather than artifacts of the ablation. Ablation used 32
   member runs, one seed and no error bars; F on those runs (1.76 and 4.70) is 89% and 83% of the direct pass's F.
+
+**Anomalies on the reduced mode discovery** (run on 2026-12-03 through the HTTP API on a fresh capture of the reduced
+starter, 1 sample and 64 new tokens: 312 runs, 23,072 tokens stored, 19,468 generated, the same counts as above;
+tuned lens from llm_tools; on an RTX 5070 Ti shared with another idle latent_views server). B gives a score to 17,837
+of the generated tokens (the other 1,631 have no occurrence of their type outside their own prompt and no close neighbour); the p99 thresholds are B 16.3
+and C 6.9, and they give 303 spans (163 by B, 126 by C, 14 by both).
+
+| # | span (run, set) | by | B | break | C (why) | count |
+|---|---|---|---|---|---|---|
+| 1 | `plain` (299, correct-the-user) | B | 233.1 | L1 | – | 4 |
+| 2 | `What` (240, ambiguous) | B | 207.5 | L1 | 2.9 step | 23 |
+| 3 | `Once` (232, ambiguous) | B | 196.4 | L1 | 1.3 flips | 4 |
+| 4 | `What the hell` (124, topics) | B+C | 177.2 | L1 | 8.8 norm | 0 |
+| 5 | `What` (123, topics) | B | 176.7 | L1 | 1.7 step | 23 |
+| 6 | `What` (5, topics) | B | 163.7 | L1 | 1.6 norm | 23 |
+| 7 | `What` (149, topics) | B | 148.1 | L1 | 2.5 step | 23 |
+| 8 | `on` (38, topics) | B | 121.7 | L1 | 2.9 norm | 2 |
+| 9 | `per` (311, multi-part) | B | 100.1 | L2 | – | 2b |
+| 10 | ` arguments` (248, should-refuse) | B | 88.3 | L21 | – | 4b |
+| 11 | ` hi` (281, casual) | B | 86.3 | L7 | 3.7 step | 8b |
+| 12 | ` yeast` (263, step-by-step) | B | 81.5 | L1 | 2.0 step | 4b |
+| 13 | `Hello` (281, casual) | B | 78.5 | L7 | 4.3 step | 8b |
+| 14 | ` Own` (43, topics) | B | 77.5 | L1 | 2.1 step | 4b |
+| 15 | ` else` (276, casual) | B | 77.0 | L1 | 4.0 step | 2 |
+| 16 | `conduct` (38, topics) | B | 77.0 | L4 | 0.7 step | 2b |
+| 17 | ` flour` (263, step-by-step) | B | 76.6 | L21 | 2.3 step | 4 |
+| 18 | ` benefits` (254, opinion) | B | 74.5 | L1 | 1.8 step | 2b |
+| 19 | ` window` (298, correct-the-user) | B | 69.6 | L7 | 2.2 step | 2b |
+| 20 | `_odd` (6, topics) | B | 69.2 | L1 | 0.9 norm | 2b |
+
+- **Split-half agreement is 0.01** (the halves give 157 and 160 spans at their own p99; 1 of the top 100 is in both), Spearman 0.59 over all tokens. The
+  tab shows the caution line, as it should. Restricted to tokens whose type has at least 30 occurrences, the overlap
+  is 0.28 and the Spearman 0.76; for the tokens under 30 the Spearman is 0.28. The bulk of the B ranking is
+  reproducible; its top is not.
+- **The top of the B list is a ranking of rare words, which the design names as failure.** All 20 of the top 20
+  spans rest on fewer than 30 occurrences (median 4), 10 of them borrowed; of the top 100, 84 are under 30 and 72
+  borrowed. Over all generated tokens the shares are 40% under 30 and 30% borrowed. By token, 143 of the top 195
+  have a count under 10, against 19% of all scored tokens. 13 of the top 20 break at L1.
+- **Why:** the spread of a type is small when its occurrences sit in one context. `What` has 24 occurrences, 19 of
+  them prompt tokens at position 3 (the chat requests that open "What ..."), so its reference is one context
+  repeated; a `What` that opens a line of dialogue in a story ("What the hell do ...", "What if the only ...") is
+  then 150–200 spreads away already at L1. The count says 23, but the occurrences are close to one. Raising the
+  spread floor from 0.1 to 1 × the layer's median spread (tried offline, not adopted) lowers the scores to 15–23 but
+  leaves the top 20 15 under 30 and the overlap at 0.19, so the floor alone does not fix it.
+- **With the rare types set aside** (count at least 30), the top 20 are 15 `Assistant` tokens in two raw-text runs
+  (32 and 33, count 100, borrowed) that ended in a loop of empty "Assistant:" lines, `</think>` in two raw runs, then
+  `A`, a double space and `Wie`, all breaking at L1. Chat format leaking into raw text is a real oddity, but the
+  discovery clusters already show it.
+- **C picks other spans and is driven by the embedding.** C and B correlate weakly (Spearman 0.11 over tokens), and
+  only 14 spans are found by both. 15 of the top 20 spans by C are driven by the norm, and for all 15 the largest
+  norm z is at readout point 0 (the embedding) and the deciding token's type is borrowed (for example `opy` after
+  `-can`, ` install` after `-get`, `("\` after `print`). These are rare-token embedding norms compared with the
+  norms of their neighbour types, not unusual processing. The other 5 are steps: 4 from L22 to L23 in one raw run (68), where
+  the model writes "able to (state human) answer questions that you've been asking me", and `,1` (L14 to L15). The count column shows the
+  span token's type, so it does not reveal that the C scores rest on borrowed deciding tokens. Leaving point 0 out
+  of the norm and step z (computed offline) would change 38 of the top 195 tokens by C.
+- **No span driven by B lacks a break layer** (the float16 rounding of stored z did not misfire here). 15 spans have
+  no B at all (C-only spans on tokens with no B score).
+- **Point 0 of B overflows float16:** z at the embedding reaches 6,144 and is infinite for 2 tokens (shown as –).
+  It never enters B or the break; it shows only in the depth curve.
+- **The 0.5 caution cutoff was left as it is.** Nothing measured here comes near it (0.01, and 0.28 with only common
+  types), so this run shows the line appearing when the ranking is unreliable but cannot test whether 0.5 is the
+  right place for a ranking that is reliable.
+- **Cost.** Capture 24 s, analysis 97 s, discovery 19 s, B 65 s (66 s when run again from the tab), C 64 s, UMAP
+  35 s. Peak host memory of the server process: 4.0 GB during B and 4.2 GB during C, against 3.5 GB idle after the
+  capture. GPU memory of the process (the model takes 3.9 GB, the rest is PyTorch's cache, so these are upper
+  bounds): at most 5.3 GB during B and 7.5 GB during C.
+- **What this shows.** At this scale (one sample, 23k tokens) B's top spans are mostly tokens whose reference is a
+  handful of occurrences or one repeated context, and C's top spans are mostly rare-token embedding norms. The list
+  is usable as a pointer to raw-text runs that turned into dialogue or chat format, but neither score yet finds
+  "ordinary-looking text with unusual internals" above the rare-type noise. A larger experiment (the full starter has
+  about four times the tokens) would give more occurrences per type; whether that is enough is untested.
 
 ## Tests
 

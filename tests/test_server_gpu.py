@@ -32,7 +32,7 @@ def test_discovery_experiment_end_to_end(rt, tmp_path):
         assert time.time() < end, "job did not finish"
         time.sleep(0.2)
     assert s["error"] is None and s["eid"] == eid
-    assert stages <= {"capture", "analysis", "discovery"}
+    assert stages <= {"capture", "analysis", "discovery", "anomaly"}  # B runs after every capture
     e = client.get(f"/api/experiments/{eid}").json()
     assert e["meta"]["status"] == "done" and len(e["runs"]) == 12
     for layer in (0, P - 1):
@@ -40,3 +40,4 @@ def test_discovery_experiment_end_to_end(rt, tmp_path):
         assert len(v["rows"]) > 0 and len(v["coords"]) == 3 * len(v["rows"])
     d = client.get(f"/api/experiments/{eid}/discovery", params={"variant": "token", "k": 8}).json()
     assert len(d["layers"]) == P
+    assert client.get(f"/api/experiments/{eid}/anomalies").json()["b_status"] == "ok"
