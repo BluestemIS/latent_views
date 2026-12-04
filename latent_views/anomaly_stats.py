@@ -121,24 +121,30 @@ def loo_means(X: torch.Tensor, keys: np.ndarray, units: np.ndarray,
     return mean.reshape(X.shape), ok.cpu().numpy()
 
 
+def _group_median(values: np.ndarray, kinv: np.ndarray, nk: int) -> np.ndarray:
+    """Per group, the median of its non-NaN values (NaN for a group with none), from one sort."""
+    order = np.lexsort((values, kinv))  # by group, then value; NaN last within a group
+    sv = values[order]
+    n_all = np.bincount(kinv, minlength=nk)
+    n_fin = np.bincount(kinv[~np.isnan(values)], minlength=nk)
+    start = np.cumsum(n_all) - n_all
+    has = n_fin > 0
+    lo = np.where(has, start + (n_fin - 1) // 2, 0)
+    hi = np.where(has, start + n_fin // 2, 0)
+    med = (sv[lo] + sv[hi]) / 2 if len(sv) else np.empty(nk)
+    return np.where(has, med, np.nan)
+
+
 def robust_z(values: np.ndarray, keys: np.ndarray, center: np.ndarray | None = None,
              floor_scale: float = SPREAD_FLOOR) -> np.ndarray:
     """(value - center) / spread per key; center defaults to the key's median, NaN values stay NaN."""
     values = np.asarray(values, float); keys = np.asarray(keys)
     uk, kinv = np.unique(keys, return_inverse=True)
+    nk = len(uk)
     if center is None:
-        med = np.full(len(uk), np.nan)
-        for i in range(len(uk)):
-            v = values[kinv == i]
-            if np.isfinite(v).any():
-                med[i] = np.nanmedian(v)
-        center = med[kinv]
+        center = _group_median(values, kinv, nk)[kinv]
     dev = values - np.asarray(center, float)
-    spread = np.full(len(uk), np.nan)
-    for i in range(len(uk)):
-        d = np.abs(dev[kinv == i])
-        if np.isfinite(d).any():
-            spread[i] = MAD * np.nanmedian(d)
+    spread = MAD * _group_median(np.abs(dev), kinv, nk)
     floor = floor_scale * np.nanmedian(spread) if np.isfinite(spread).any() else 0.0
     spread = np.maximum(spread, floor)
     s = spread[kinv]
