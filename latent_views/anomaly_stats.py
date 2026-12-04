@@ -5,8 +5,9 @@ A token is judged against other occurrences of the same token type, but only occ
 (whole prompts), so a prompt never sets its own baseline. A type is rare when, even before its largest single
 unit is removed, too few reference occurrences remain (total minus the largest unit's count < MIN_COUNT). A rare
 type then borrows: it merges with its nearest types by cosine of their vectors (at least NEIGHBOR_MIN_COS), nearest
-first, until that worst-case count reaches MIN_COUNT. The merged rows share one key (the nearest neighbour's type
-id). A rare type with no close neighbour keeps its own key and is not marked borrowed; its count is whatever it
+first, until that worst-case count reaches MIN_COUNT. All merged types are pooled into one group (union-find, so
+chains and mutual pairs collapse) whose rows share one key (the smallest type id in the group); common types a rare
+type joins share that key too. A rare type with no close neighbour keeps its own key and is not marked borrowed; its count is whatever it
 has (possibly 0, which the caller scores as NaN).
 
 Reference rows (`ref`) are the rows allowed to form statistics; every row still gets a key and a count, so a
@@ -53,7 +54,15 @@ def stat_keys(types: np.ndarray, units: np.ndarray, type_vecs: dict[int, np.ndar
     ids = [t for t in per_type if t in type_vecs]
     unit_vecs = {t: np.asarray(type_vecs[t], float) for t in ids}
     unit_vecs = {t: v / n for t, v in unit_vecs.items() if (n := np.linalg.norm(v)) > 0}
-    remap: dict[int, int] = {}
+    parent = {t: t for t in per_type}
+    rare_merged: set[int] = set()
+
+    def find(t: int) -> int:
+        while parent[t] != t:
+            parent[t] = parent[parent[t]]
+            t = parent[t]
+        return t
+
     for t, counts in per_type.items():
         if _worst_case(counts) >= MIN_COUNT or t not in unit_vecs:
             continue
@@ -67,10 +76,14 @@ def stat_keys(types: np.ndarray, units: np.ndarray, type_vecs: dict[int, np.ndar
             merged.update(per_type[o])
             used.append(o)
         if used:
-            remap[t] = used[0]
+            rare_merged.add(t)
+            for o in used:
+                ra, rb = find(t), find(o)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
 
-    key = np.array([remap.get(int(t), int(t)) for t in types], np.int64)
-    borrowed = np.array([int(t) in remap for t in types], bool)
+    key = np.array([find(int(t)) for t in types], np.int64)
+    borrowed = np.array([int(t) in rare_merged for t in types], bool)
     _, kinv = np.unique(key, return_inverse=True)
     _, uinv = np.unique(units, return_inverse=True)
     nk, nu = int(kinv.max(initial=-1)) + 1, int(uinv.max(initial=-1)) + 1

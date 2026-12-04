@@ -17,7 +17,7 @@ def test_rare_type_borrows_nearest_by_cosine():
     assert k.borrowed[:3].all() and k.key[0] == k.key[3] and k.key[0] != k.key[23]
 
 
-def test_rare_type_without_neighbour_has_no_count():
+def test_rare_type_without_neighbour_keeps_own_key_and_low_count():
     types = np.array([1] * 3 + [3] * 20); units = np.arange(23)
     k = stat_keys(types, units, {1: np.array([1., 0]), 3: np.array([0., 1])})
     assert k.count[:3].tolist() == [2, 2, 2] and not k.borrowed[:3].any() and k.key[0] != k.key[3]
@@ -60,3 +60,28 @@ def test_robust_z_nan_stays_nan_and_center_used():
     assert np.isnan(z[3]) and np.isfinite(z[[0, 1, 2, 4]]).all()
     z2 = robust_z(v, keys, center=v.copy() - 1.0)
     assert np.isnan(z2[3]) and np.isfinite(z2[[0, 1, 2, 4]]).all() and z2[0] > 0
+
+
+def test_rare_type_pools_two_neighbours_to_reach_min_count():
+    # type 1: 3 rows; neighbours 2 and 3 have 8 rows each (worst-case 7), so both are needed
+    types = np.array([1] * 3 + [2] * 8 + [3] * 8 + [4] * 20); units = np.arange(39)
+    vecs = {1: np.array([1., 0]), 2: np.array([.95, .05]), 3: np.array([.9, .1]), 4: np.array([0., 1])}
+    k = stat_keys(types, units, vecs)
+    assert len({k.key[0], k.key[3], k.key[11]}) == 1 and k.key[0] != k.key[19]
+    assert k.borrowed[:3].all() and (k.count[:3] >= 10).all() and k.count[0] == 18
+
+
+def test_rare_neighbour_that_itself_borrows_chains_into_one_key():
+    # 1 is rare and nearest to 2 (rare); 2 is nearest to 3 (common) -> all three pool
+    types = np.array([1] * 3 + [2] * 3 + [3] * 20); units = np.arange(26)
+    vecs = {1: np.array([1., 0.3]), 2: np.array([1., 0.]), 3: np.array([1., -0.3])}
+    k = stat_keys(types, units, vecs)
+    assert len({k.key[0], k.key[3], k.key[6]}) == 1
+
+
+def test_mutual_rare_pair_shares_one_key():
+    types = np.array([1] * 3 + [2] * 3 + [3] * 20); units = np.arange(26)
+    vecs = {1: np.array([1., 0]), 2: np.array([1., .01]), 3: np.array([0., 1])}
+    k = stat_keys(types, units, vecs)
+    assert k.key[0] == k.key[3] and k.key[0] != k.key[6] and k.borrowed[:6].all()
+    assert (k.count[:6] == 5).all()
