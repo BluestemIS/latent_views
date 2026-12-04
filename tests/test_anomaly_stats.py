@@ -1,0 +1,62 @@
+import numpy as np
+import torch
+
+from latent_views.anomaly_stats import loo_means, robust_z, stat_keys
+
+
+def test_common_type_keeps_own_key():
+    types = np.array([5] * 30); units = np.repeat(np.arange(6), 5)
+    k = stat_keys(types, units, {5: np.ones(4)})
+    assert (k.key == k.key[0]).all() and not k.borrowed.any() and (k.count == 25).all()
+
+
+def test_rare_type_borrows_nearest_by_cosine():
+    types = np.array([1] * 3 + [2] * 20 + [3] * 20); units = np.arange(43)
+    vecs = {1: np.array([1., 0]), 2: np.array([.9, .1]), 3: np.array([0., 1])}
+    k = stat_keys(types, units, vecs)
+    assert k.borrowed[:3].all() and k.key[0] == k.key[3] and k.key[0] != k.key[23]
+
+
+def test_rare_type_without_neighbour_has_no_count():
+    types = np.array([1] * 3 + [3] * 20); units = np.arange(23)
+    k = stat_keys(types, units, {1: np.array([1., 0]), 3: np.array([0., 1])})
+    assert k.count[:3].tolist() == [2, 2, 2] and not k.borrowed[:3].any() and k.key[0] != k.key[3]
+
+
+def test_ref_mask_restricts_counts_but_every_row_gets_a_key():
+    types = np.array([5] * 30); units = np.repeat(np.arange(6), 5)
+    ref = np.arange(30) < 15  # units 0-2 only
+    k = stat_keys(types, units, {5: np.ones(4)}, ref=ref)
+    assert (k.key == k.key[0]).all() and k.count[:5].tolist() == [10] * 5 and k.count[20:].tolist() == [15] * 10
+
+
+def test_loo_mean_excludes_own_unit():
+    X = torch.tensor([[0.], [0.], [10.], [10.]]); keys = np.zeros(4, int); units = np.array([0, 0, 1, 1])
+    m, ok = loo_means(X, keys, units, np.ones(4, bool))
+    assert m[:, 0].tolist() == [10., 10., 0., 0.] and ok.all()
+
+
+def test_loo_mean_single_unit_not_ok():
+    m, ok = loo_means(torch.zeros(3, 2), np.zeros(3, int), np.zeros(3, int), np.ones(3, bool))
+    assert not ok.any()
+
+
+def test_loo_mean_scalar_and_ref():
+    X = torch.tensor([1., 2., 3., 100.]); keys = np.zeros(4, int); units = np.array([0, 1, 2, 3])
+    m, ok = loo_means(X, keys, units, np.array([True, True, True, False]))
+    assert m.shape == (4,) and m[:3].tolist() == [2.5, 2.0, 1.5] and m[3].item() == 2.0 and ok.all()
+
+
+def test_robust_z_floor_prevents_blowup():
+    v = np.array([1.0] * 20 + [1.001] + list(np.linspace(0, 10, 20)))
+    keys = np.array([0] * 21 + [1] * 20)
+    z = robust_z(v, keys)
+    assert np.isfinite(z).all() and abs(z[20]) < 5
+
+
+def test_robust_z_nan_stays_nan_and_center_used():
+    v = np.array([1., 2., 3., np.nan, 5.]); keys = np.zeros(5, int)
+    z = robust_z(v, keys)
+    assert np.isnan(z[3]) and np.isfinite(z[[0, 1, 2, 4]]).all()
+    z2 = robust_z(v, keys, center=v.copy() - 1.0)
+    assert np.isnan(z2[3]) and np.isfinite(z2[[0, 1, 2, 4]]).all() and z2[0] > 0

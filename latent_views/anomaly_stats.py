@@ -1,0 +1,134 @@
+"""Per-type statistics behind the anomaly scores: which rows share a statistic, leave-one-prompt-out means, and
+robust z-scores.
+
+A token is judged against other occurrences of the same token type, but only occurrences in other holdout units
+(whole prompts), so a prompt never sets its own baseline. A type is rare when, even before its largest single
+unit is removed, too few reference occurrences remain (total minus the largest unit's count < MIN_COUNT). A rare
+type then borrows: it merges with its nearest types by cosine of their vectors (at least NEIGHBOR_MIN_COS), nearest
+first, until that worst-case count reaches MIN_COUNT. The merged rows share one key (the nearest neighbour's type
+id). A rare type with no close neighbour keeps its own key and is not marked borrowed; its count is whatever it
+has (possibly 0, which the caller scores as NaN).
+
+Reference rows (`ref`) are the rows allowed to form statistics; every row still gets a key and a count, so a
+split-half scheme can score one half against the other.
+
+robust_z scales (value - center) by the key's median absolute deviation (times MAD, so it matches a standard
+deviation for normal data), floored at a share of the median spread over all keys so a nearly constant key cannot
+turn tiny differences into huge scores. All torch code runs on the device of its input.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+MIN_COUNT = 10
+NEIGHBOR_MIN_COS = 0.5
+SPREAD_FLOOR = 0.1
+MAD = 1.4826
+
+
+@dataclass
+class StatKeys:
+    key: np.ndarray  # int64 [n]: rows with the same key share statistics
+    borrowed: np.ndarray  # bool [n]: the row's type was rare and merged with neighbours
+    count: np.ndarray  # int64 [n]: reference rows with the same key outside the row's own unit
+
+
+def _worst_case(unit_counts: Counter) -> int:
+    """Reference rows left when the single largest unit is removed."""
+    return sum(unit_counts.values()) - max(unit_counts.values(), default=0)
+
+
+def stat_keys(types: np.ndarray, units: np.ndarray, type_vecs: dict[int, np.ndarray],
+              ref: np.ndarray | None = None) -> StatKeys:
+    types = np.asarray(types); units = np.asarray(units)
+    ref = np.ones(len(types), bool) if ref is None else np.asarray(ref, bool)
+    per_type: dict[int, Counter] = {int(t): Counter() for t in np.unique(types)}
+    for t, u in zip(types[ref].tolist(), units[ref].tolist()):
+        per_type[t][u] += 1
+
+    ids = [t for t in per_type if t in type_vecs]
+    unit_vecs = {t: np.asarray(type_vecs[t], float) for t in ids}
+    unit_vecs = {t: v / n for t, v in unit_vecs.items() if (n := np.linalg.norm(v)) > 0}
+    remap: dict[int, int] = {}
+    for t, counts in per_type.items():
+        if _worst_case(counts) >= MIN_COUNT or t not in unit_vecs:
+            continue
+        cands = sorted(((float(unit_vecs[t] @ unit_vecs[o]), o) for o in unit_vecs if o != t), reverse=True)
+        cands = [(c, o) for c, o in cands if c >= NEIGHBOR_MIN_COS]
+        merged = Counter(counts)
+        used = []
+        for _, o in cands:
+            if _worst_case(merged) >= MIN_COUNT:
+                break
+            merged.update(per_type[o])
+            used.append(o)
+        if used:
+            remap[t] = used[0]
+
+    key = np.array([remap.get(int(t), int(t)) for t in types], np.int64)
+    borrowed = np.array([int(t) in remap for t in types], bool)
+    _, kinv = np.unique(key, return_inverse=True)
+    _, uinv = np.unique(units, return_inverse=True)
+    nk, nu = int(kinv.max(initial=-1)) + 1, int(uinv.max(initial=-1)) + 1
+    per_key = np.bincount(kinv[ref], minlength=nk)
+    per_pair = np.bincount(kinv[ref] * nu + uinv[ref], minlength=nk * nu)
+    count = per_key[kinv] - per_pair[kinv * nu + uinv]
+    return StatKeys(key, borrowed, count.astype(np.int64))
+
+
+def loo_means(X: torch.Tensor, keys: np.ndarray, units: np.ndarray,
+              ref: np.ndarray) -> tuple[torch.Tensor, np.ndarray]:
+    """Per row, the mean of X over reference rows with the same key and a different unit.
+
+    X is [n, d] or [n]. Returns the means (NaN where there are no such rows) and a bool mask of rows that have some.
+    """
+    dev = X.device
+    _, kinv = np.unique(keys, return_inverse=True)
+    _, uinv = np.unique(units, return_inverse=True)
+    nk, nu = int(kinv.max(initial=-1)) + 1, int(uinv.max(initial=-1)) + 1
+    ref = np.asarray(ref, bool)
+    flat = X.reshape(len(X), -1)
+    k = torch.from_numpy(kinv).to(dev)
+    p = torch.from_numpy(kinv * nu + uinv).to(dev)
+    r = torch.from_numpy(np.flatnonzero(ref)).to(dev)
+    xr = flat[r]
+    key_sum = torch.zeros(nk, flat.shape[1], dtype=flat.dtype, device=dev).index_add_(0, k[r], xr)
+    pair_sum = torch.zeros(nk * nu, flat.shape[1], dtype=flat.dtype, device=dev).index_add_(0, p[r], xr)
+    ones = torch.ones(len(r), dtype=flat.dtype, device=dev)
+    key_n = torch.zeros(nk, dtype=flat.dtype, device=dev).index_add_(0, k[r], ones)
+    pair_n = torch.zeros(nk * nu, dtype=flat.dtype, device=dev).index_add_(0, p[r], ones)
+    den = key_n[k] - pair_n[p]
+    ok = den > 0
+    mean = (key_sum[k] - pair_sum[p]) / den.clamp(min=1).unsqueeze(1)
+    mean = torch.where(ok.unsqueeze(1), mean, torch.full_like(mean, float("nan")))
+    return mean.reshape(X.shape), ok.cpu().numpy()
+
+
+def robust_z(values: np.ndarray, keys: np.ndarray, center: np.ndarray | None = None,
+             floor_scale: float = SPREAD_FLOOR) -> np.ndarray:
+    """(value - center) / spread per key; center defaults to the key's median, NaN values stay NaN."""
+    values = np.asarray(values, float); keys = np.asarray(keys)
+    uk, kinv = np.unique(keys, return_inverse=True)
+    if center is None:
+        med = np.full(len(uk), np.nan)
+        for i in range(len(uk)):
+            v = values[kinv == i]
+            if np.isfinite(v).any():
+                med[i] = np.nanmedian(v)
+        center = med[kinv]
+    dev = values - np.asarray(center, float)
+    spread = np.full(len(uk), np.nan)
+    for i in range(len(uk)):
+        d = np.abs(dev[kinv == i])
+        if np.isfinite(d).any():
+            spread[i] = MAD * np.nanmedian(d)
+    floor = floor_scale * np.nanmedian(spread) if np.isfinite(spread).any() else 0.0
+    spread = np.maximum(spread, floor)
+    s = spread[kinv]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = dev / s
+    return np.where(s > 0, z, np.where(np.isnan(dev), np.nan, 0.0))
