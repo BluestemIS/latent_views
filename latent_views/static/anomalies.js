@@ -8,8 +8,8 @@
 const $ = (s) => document.querySelector(s);
 const NOTE = 'How to read this: B: how far a token\'s state is from other uses of the same token, in robust z-scores ' +
   '(median absolute deviation). C: how unusual its path through the layers is. A count marked b borrowed statistics ' +
-  'from similar tokens. A ranking always has a top: trust a span more when it recurs in other samples and the ' +
-  'agreement figure is high.';
+  'from similar tokens; "· C" gives the count behind C, of the token that produced the span\'s token. A ranking ' +
+  'always has a top: trust a span more when it recurs in other samples and the agreement figure is high.';
 const CAUTION = 'The ranking depends heavily on which runs are used; treat individual spans with caution.';
 const WHY = {
   missing: 'Not computed yet. B scores every generated token against other uses of the same token; it needs no model.',
@@ -243,6 +243,13 @@ export function createAnomalies(ctx) {
     if (h.caution) head.append(el('p', 'an-caution', CAUTION));
   }
 
+  // B's count of the shown tokens' type; when C drove the span, also C's count of the deciding tokens' type.
+  function countCell(s) {
+    let out = `${s.count}${s.borrowed ? 'b' : ''}`;
+    if (s.by.includes('C') && s.c_count != null) out += ` · C ${s.c_count}${s.c_borrowed ? 'b' : ''}`;
+    return out;
+  }
+
   function renderTable(d) {
     const t = $('#an-table');
     t.replaceChildren();
@@ -263,7 +270,7 @@ export function createAnomalies(ctx) {
       sp.title = s.text;
       const cells = [String(i + 1), String(s.run), sp, s.by, num(s.b), s.break == null ? '–' : `L${s.break}`,
         s.c == null ? '–' : `${num(s.c)}${s.c_why ? ` ${s.c_why}` : ''}`, num(s.surprisal),
-        s.loop ? s.loop.toFixed(2) : '–', s.leak ? '✓' : '', `${s.count}${s.borrowed ? 'b' : ''}`, s.recurs ?? '–'];
+        s.loop ? s.loop.toFixed(2) : '–', s.leak ? '✓' : '', countCell(s), s.recurs ?? '–'];
       cells.forEach((c, k) => {
         const td = c instanceof Node ? c : el('td', k >= 4 && k !== 5 && k !== 9 && k !== 11 ? 'num' : null, c);
         row.append(td);

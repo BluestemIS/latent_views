@@ -1,12 +1,15 @@
 """Anomaly scores for generated tokens. B: how far a token's state sits from other occurrences of the same token
 type (other prompts only), per readout point, as a robust z-score.
 
-Space: analysis.normalize of each readout point. Type statistics: leave-one-holdout-unit-out means over all rows
-(prompt and generated) with the same key (see anomaly_stats). Score: robust z (median centre, MAD spread, floored) of
-the distance to that mean, with centre, spread and floor taken from the reference rows of a key only (all rows for the
-full reference, one half's rows for a half), reported for generated rows. Column 0 is stored but the
-peak takes k >= 1 only (at L0 every occurrence of a type is identical). Three references are computed in one pass
-over the layers: all rows, and rows of each random half of the holdout units (for split-half agreement).
+Space: analysis.normalize of each readout point. Type statistics: leave-one-holdout-unit-out means over the
+reference rows with the same key (see anomaly_stats). Reference rows are generated rows only: prompt templates repeat
+the same tokens at the same positions, which would collapse a type's spread. Type vectors for borrowing still come
+from all rows at L0. Score: robust z (median centre, MAD spread, floored) of the distance to that mean, with centre,
+spread and floor taken from the reference rows of a key only (all generated rows for the full reference, one half's
+generated rows for a half), reported for generated rows and clipped to +-Z_CLIP. Column 0 is stored but the peak
+takes k >= 1 only (at L0 every occurrence of a type is identical). Three references are computed in one pass over
+the layers: all generated rows, and generated rows of each random half of the holdout units (for split-half
+agreement).
 """
 from __future__ import annotations
 
@@ -22,7 +25,8 @@ from latent_views.anomaly_stats import loo_means, robust_z, stat_keys
 from latent_views.dataset import Dataset
 from latent_views.store import Store
 
-VERSION = 1
+VERSION = 2
+Z_CLIP = 60000.0  # below float16's largest finite value (65504)
 
 
 def signature(ds: Dataset) -> dict:
@@ -64,12 +68,13 @@ def score_b(ds: Dataset, progress: Callable[[int, int], None] = lambda d, t: Non
     if len(gen) == 0:
         e32 = np.empty(0, np.float32)
         return {"rows": np.empty(0, np.int64), "z": np.empty((0, P), np.float16), "peak": e32,
-                "count": np.empty(0, np.int32), "borrowed": np.empty(0, bool),
+                "count": np.empty(0, np.int32), "units": np.empty(0, np.int32), "borrowed": np.empty(0, bool),
                 "peak_h1": e32.copy(), "peak_h2": e32.copy()}
     types = ds.tokens.token_id
     units = ds.holdout_of_row()
     h1 = halves(ds)
-    refs = {"all": np.ones(len(types), bool), "h1": h1, "h2": ~h1}
+    g = ds.generated()
+    refs = {"all": g, "h1": g & h1, "h2": g & ~h1}
     vecs = _type_vecs(ds, types)
     keys = {n: stat_keys(types, units, vecs, r) for n, r in refs.items()}
     z = {n: np.full((len(gen), P), np.nan, np.float32) for n in refs}
@@ -81,12 +86,13 @@ def score_b(ds: Dataset, progress: Callable[[int, int], None] = lambda d, t: Non
             mean, ok = loo_means(Xn, keys[n].key, units, r)
             dist = torch.linalg.norm(Xn - mean, dim=1).cpu().numpy().astype(np.float64)
             dist[~ok] = np.nan
-            z[n][:, k] = robust_z(dist, keys[n].key, ref=r)[gen]
+            z[n][:, k] = np.clip(robust_z(dist, keys[n].key, ref=r)[gen], -Z_CLIP, Z_CLIP)
         del Xn
         progress(k + 1, P)
     full = keys["all"]
     return {"rows": gen.astype(np.int64), "z": z["all"].astype(np.float16), "peak": _peak(z["all"]),
-            "count": full.count[gen].astype(np.int32), "borrowed": full.borrowed[gen],
+            "count": full.count[gen].astype(np.int32), "units": full.units[gen].astype(np.int32),
+            "borrowed": full.borrowed[gen],
             "peak_h1": _peak(z["h1"]), "peak_h2": _peak(z["h2"])}
 
 

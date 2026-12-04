@@ -1,7 +1,8 @@
 """Ranked span list from cached anomaly scores (no model). A generated token joins a span when its B peak or its C
 score reaches that score's percentile threshold; members merge across gaps of at most one token. Each span carries
-text signals (surprisal, repeated 4-grams, template leakage), trust figures (type count, borrowed, recurrence in
-other samples) and, in the header, split-half agreement of the B ranking. Output is JSON-ready."""
+text signals (surprisal, repeated 4-grams, template leakage), trust figures (type count, distinct reference units and
+borrowed from B, the deciding type's count and borrowed from C, recurrence in other samples) and, in the header,
+split-half agreement of the B ranking. Output is JSON-ready."""
 from __future__ import annotations
 
 import math
@@ -163,11 +164,14 @@ def span_list(ds: Dataset, b: dict, c: dict | None, percentile: float = 99.0, so
     b_idx = np.full(len(t), -1, np.int64); b_idx[b["rows"]] = np.arange(len(b["rows"]))
     count = _by_row(ds, b["rows"], b["count"], np.float64); borrowed = np.zeros(len(t), bool)
     borrowed[b["rows"]] = b["borrowed"]
-    ent = drv = snt = None
+    units = _by_row(ds, b["rows"], b["units"], np.float64)
+    ent = drv = snt = c_count = c_borrowed = None
     if c is not None:
         ent = _by_row(ds, c["rows"], c["entropy"][:, -1] if c["entropy"].shape[1] else np.full(len(c["rows"]), np.nan))
         drv = np.full(len(t), -1, np.int64); drv[c["rows"]] = c["driver"]
         snt = np.zeros(len(t), bool); snt[c["rows"]] = c["sampled_not_top"]
+        c_count = _by_row(ds, c["rows"], c["count"], np.float64)
+        c_borrowed = np.zeros(len(t), bool); c_borrowed[c["rows"]] = c["borrowed"]
     with np.errstate(divide="ignore", invalid="ignore"):
         surpr = np.where(t.prob > 0, -np.log(t.prob.astype(np.float64)), np.nan)
 
@@ -197,7 +201,7 @@ def span_list(ds: Dataset, b: dict, c: dict | None, percentile: float = 99.0, so
                 "text": "".join(t.text[r] for r in rows),
                 "by": "B+C" if by_b and by_c else ("C" if by_c and not by_b else "B"),
                 "b": _fnum(bv), "break": _break_layer(zr, tb), "c": None, "c_why": None, "entropy": None,
-                "sampled_not_top": False}
+                "sampled_not_top": False, "c_count": None, "c_borrowed": False}
         if c is not None:
             cv = cs[rows]
             if np.isfinite(cv).any():
@@ -208,6 +212,9 @@ def span_list(ds: Dataset, b: dict, c: dict | None, percentile: float = 99.0, so
             ev = ent[rows]
             item["entropy"] = _fnum(np.nanmax(ev)) if np.isfinite(ev).any() else None
             item["sampled_not_top"] = bool(snt[rows].any())
+            cc = c_count[mem]
+            item["c_count"] = int(np.nanmin(cc)) if np.isfinite(cc).any() else None
+            item["c_borrowed"] = bool(c_borrowed[mem].any())
         sv = surpr[rows]
         item["surprisal"] = _fnum(np.nanmax(sv)) if np.isfinite(sv).any() else None
         item["loop"] = float(loops[s["run"]])
@@ -215,6 +222,8 @@ def span_list(ds: Dataset, b: dict, c: dict | None, percentile: float = 99.0, so
         item["leak"] = bool(kind_raw and any(t.text[r].strip() in TEMPLATE for r in mem))
         item["count"] = int(count[rows].min())
         item["borrowed"] = bool(borrowed[rows].any())
+        um = units[mem]
+        item["units"] = int(np.nanmin(um)) if np.isfinite(um).any() else None
         others = [r for r in by_group[run_group[s["run"]]] if r != s["run"]]
         if others:
             lo, hi = s["start"] - o - RECUR_WINDOW, s["end"] - o + RECUR_WINDOW

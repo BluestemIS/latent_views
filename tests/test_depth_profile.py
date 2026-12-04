@@ -91,3 +91,51 @@ def test_score_c_shapes_and_empty(tmp_path, make_experiment):
     e = depth_profile.score_c(rt, Dataset.open(store2, eid2), _FakeLens())
     assert len(e["rows"]) == 0 and e["step"].shape == (0, P - 1) and e["top1"].dtype == np.int32
     assert e["driver"].dtype == np.int8 and e["score"].dtype == np.float32
+
+
+def _cpu_rt():
+    return types.SimpleNamespace(name="m/x", dev="cpu", lock=__import__("threading").RLock())
+
+
+def _six(tmp_path, make_experiment, monkeypatch):
+    from latent_views.store import Store
+    def vecs(ds, ids):   # every type its own direction: nothing borrows, so L0 cannot change the keys
+        u = np.unique(ids)
+        return {int(t): np.eye(len(u))[i] for i, t in enumerate(u)}
+    monkeypatch.setattr(depth_profile, "_type_vecs", vecs)
+    store = Store(tmp_path)
+    eid, _ = make_experiment(store, n_gen=6, samples=2, sets={"A": [f"q{i}" for i in range(6)]})
+    return store, eid
+
+
+def test_c_excludes_point0(tmp_path, make_experiment, monkeypatch):
+    store, eid = _six(tmp_path, make_experiment, monkeypatch)
+    a = depth_profile.score_c(_cpu_rt(), Dataset.open(store, eid), _FakeLens())
+    t = Dataset.open(store, eid).tokens
+    i = int(np.flatnonzero((t.run[a["rows"]] == 3) & (t.pos[a["rows"]] == 6))[0])
+    dec = int(a["deciding"][i])
+    n, d = store.meta(eid)["n_tokens"], store.meta(eid)["d_model"]
+    m = np.memmap(store.root / eid / "states" / "L0.bin", np.float16, "r+", shape=(n, d))
+    m[dec] = (m[dec].astype(np.float32) * 100).astype(np.float16)
+    m.flush()
+    b = depth_profile.score_c(_cpu_rt(), Dataset.open(store, eid), _FakeLens())
+    assert b["norm"][i, 0] > 10 * a["norm"][i, 0]
+    assert np.isfinite(a["z_norm"][i]) and np.isfinite(a["z_step"][i])
+    assert b["z_norm"][i] == a["z_norm"][i] and b["z_step"][i] == a["z_step"][i]
+
+
+def test_c_count_fields(tmp_path, make_experiment, monkeypatch):
+    from latent_views.store import Store
+    store, eid = _six(tmp_path, make_experiment, monkeypatch)
+    ds = Dataset.open(store, eid)
+    a = depth_profile.score_c(_cpu_rt(), ds, _FakeLens())
+    n = len(a["rows"])
+    assert a["count"].dtype == np.int32 and a["units"].dtype == np.int32 and a["borrowed"].dtype == bool
+    assert len(a["count"]) == len(a["units"]) == len(a["borrowed"]) == n
+    first = ds.tokens.is_prompt[a["deciding"]]   # the first generated token's deciding row is a prompt row
+    assert first.any() and (a["count"][first] == 0).all() and np.isnan(a["z_norm"][first]).all()
+    assert (a["count"][~first] == 10).all() and (a["units"][~first] == 5).all()
+    store2 = Store(tmp_path / "e"); eid2, _ = make_experiment(store2, n_gen=0)
+    e = depth_profile.score_c(_cpu_rt(), Dataset.open(store2, eid2), _FakeLens())
+    assert e["count"].dtype == np.int32 and e["units"].dtype == np.int32 and e["borrowed"].dtype == bool
+    assert len(e["count"]) == len(e["units"]) == len(e["borrowed"]) == 0

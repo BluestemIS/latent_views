@@ -2,16 +2,17 @@
 robust z-scores.
 
 A token is judged against other occurrences of the same token type, but only occurrences in other holdout units
-(whole prompts), so a prompt never sets its own baseline. A type is rare when, even before its largest single
-unit is removed, too few reference occurrences remain (total minus the largest unit's count < MIN_COUNT). A rare
-type then borrows: it merges with its nearest types by cosine of their vectors (at least NEIGHBOR_MIN_COS), nearest
-first, until that worst-case count reaches MIN_COUNT. All merged types are pooled into one group (union-find, so
-chains and mutual pairs collapse) whose rows share one key (the smallest type id in the group); common types a rare
-type joins share that key too. A rare type with no close neighbour keeps its own key and is not marked borrowed; its count is whatever it
-has (possibly 0, which the caller scores as NaN).
+(whole prompts), so a prompt never sets its own baseline. A type is rare when, with its largest single unit
+removed, too few reference occurrences remain (total minus the largest unit's count < MIN_COUNT), or when, with any
+one unit removed, too few distinct units remain (distinct units - 1 < MIN_UNITS): occurrences that nearly all sit in
+one context have no real spread. A rare type then borrows: it merges with its nearest types by cosine of their
+vectors (at least NEIGHBOR_MIN_COS), nearest first, until both worst cases reach their minimum. All merged types are
+pooled into one group (union-find, so chains and mutual pairs collapse) whose rows share one key (the smallest type
+id in the group); common types a rare type joins share that key too. A rare type with no close neighbour keeps its
+own key and is not marked borrowed; its count is whatever it has (possibly 0, which the caller scores as NaN).
 
-Reference rows (`ref`) are the rows allowed to form statistics; every row still gets a key and a count, so a
-split-half scheme can score one half against the other.
+Reference rows (`ref`) are the rows allowed to form statistics; every row still gets a key, a count and a units
+figure, so a split-half scheme can score one half against the other.
 
 robust_z scales (value - center) by the key's median absolute deviation (times MAD, so it matches a standard
 deviation for normal data), floored at a share of the median spread over all keys so a nearly constant key cannot
@@ -26,6 +27,7 @@ import numpy as np
 import torch
 
 MIN_COUNT = 10
+MIN_UNITS = 5
 NEIGHBOR_MIN_COS = 0.5
 SPREAD_FLOOR = 0.1
 MAD = 1.4826
@@ -36,11 +38,17 @@ class StatKeys:
     key: np.ndarray  # int64 [n]: rows with the same key share statistics
     borrowed: np.ndarray  # bool [n]: the row's type was rare and merged with neighbours
     count: np.ndarray  # int64 [n]: reference rows with the same key outside the row's own unit
+    units: np.ndarray  # int64 [n]: distinct units with reference rows of the same key, other than the row's own
 
 
 def _worst_case(unit_counts: Counter) -> int:
     """Reference rows left when the single largest unit is removed."""
     return sum(unit_counts.values()) - max(unit_counts.values(), default=0)
+
+
+def _rare(unit_counts: Counter) -> bool:
+    units = sum(1 for v in unit_counts.values() if v > 0)
+    return _worst_case(unit_counts) < MIN_COUNT or units - 1 < MIN_UNITS
 
 
 def stat_keys(types: np.ndarray, units: np.ndarray, type_vecs: dict[int, np.ndarray],
@@ -64,14 +72,14 @@ def stat_keys(types: np.ndarray, units: np.ndarray, type_vecs: dict[int, np.ndar
         return t
 
     for t, counts in per_type.items():
-        if _worst_case(counts) >= MIN_COUNT or t not in unit_vecs:
+        if not _rare(counts) or t not in unit_vecs:
             continue
         cands = sorted(((float(unit_vecs[t] @ unit_vecs[o]), o) for o in unit_vecs if o != t), reverse=True)
         cands = [(c, o) for c, o in cands if c >= NEIGHBOR_MIN_COS]
         merged = Counter(counts)
         used = []
         for _, o in cands:
-            if _worst_case(merged) >= MIN_COUNT:
+            if not _rare(merged):
                 break
             merged.update(per_type[o])
             used.append(o)
@@ -91,7 +99,11 @@ def stat_keys(types: np.ndarray, units: np.ndarray, type_vecs: dict[int, np.ndar
     _, pinv = np.unique(kinv * nu + uinv, return_inverse=True)
     per_pair = np.bincount(pinv[ref], minlength=int(pinv.max(initial=-1)) + 1)
     count = per_key[kinv] - per_pair[pinv]
-    return StatKeys(key, borrowed, count.astype(np.int64))
+    pair_key = np.zeros(len(per_pair), np.int64)
+    pair_key[pinv] = kinv
+    units_per_key = np.bincount(pair_key[per_pair > 0], minlength=nk)
+    n_units = units_per_key[kinv] - (per_pair[pinv] > 0)
+    return StatKeys(key, borrowed, count.astype(np.int64), n_units.astype(np.int64))
 
 
 def loo_means(X: torch.Tensor, keys: np.ndarray, units: np.ndarray,

@@ -111,3 +111,31 @@ def test_robust_z_ref_sets_centre_spread_and_floor_from_ref_rows_only():
     z = robust_z(v, keys, ref=ref)
     np.testing.assert_allclose(z, robust_z(v[:5], keys[:5]).tolist() + [(x - 3) / (MAD * 1.0) for x in v[5:]])
     assert np.allclose(robust_z(v, keys), robust_z(v, keys, ref=np.ones(8, bool)))
+
+
+def test_one_context_type_borrows():
+    # type 1: 30 occurrences, 25 in unit 0, the other 5 over units 1-4; type 2 is its neighbour over units 10-29
+    units1 = [0] * 25 + [1, 1, 2, 3, 4]
+    types = np.array([1] * 30 + [2] * 20); units = np.array(units1 + list(range(10, 30)))
+    vecs = {1: np.array([1., 0]), 2: np.array([.9, .1])}
+    k = stat_keys(types, units, vecs)
+    assert k.borrowed[:30].all() and k.key[0] == k.key[30]
+    assert k.units[0] == 24 and k.units[25] == 24   # units 0-4 and 10-29, less the row's own
+    alone = stat_keys(types[:30], units[:30], {1: np.array([1., 0])})
+    assert not alone.borrowed.any() and alone.units[0] == 4 and alone.units[25] == 4
+
+
+def test_few_units_type_borrows_although_count_is_enough():
+    # type 1: 30 occurrences, 10 in each of 3 units: worst-case count 20 >= MIN_COUNT, but only 2 other units
+    types = np.array([1] * 30 + [2] * 20); units = np.array([0] * 10 + [1] * 10 + [2] * 10 + list(range(10, 30)))
+    vecs = {1: np.array([1., 0]), 2: np.array([.9, .1])}
+    k = stat_keys(types, units, vecs)
+    assert k.borrowed[:30].all() and k.key[0] == k.key[30] and not k.borrowed[30:].any()
+
+
+def test_units_reported():
+    types = np.array([5] * 30); units = np.repeat(np.arange(6), 5)
+    k = stat_keys(types, units, {5: np.ones(4)})
+    assert k.units.dtype == np.int64 and (k.units == 5).all()
+    k = stat_keys(types, units, {5: np.ones(4)}, ref=np.arange(30) < 15)   # units 0-2 only
+    assert k.units[:5].tolist() == [2] * 5 and k.units[20:].tolist() == [3] * 10

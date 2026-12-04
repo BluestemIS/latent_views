@@ -3,9 +3,12 @@
 Generated token j is described by the states at position j - 1 (the decision that produced it; the first generated
 token uses the last prompt token's). Per readout point: step ||h_{k+1} - h_k|| / ||h_k|| (raw space), norm, and the
 lens readout (top-1, its probability, rank of the final top-1, entropy). Per token: settle layer (decided_at's
-definition), flips (changes of top-1 up to settling), and the max over points of each step and norm z. Every z is
+definition), flips (changes of top-1 up to settling), and the max of the norm z over points k >= 1 and of the step z
+over steps from point 1 on (point 0 is the embedding, where a type's norm is fixed: B leaves it out too). Every z is
 scored against the same token type (stat_keys on the deciding rows' types, other prompts only, loo_means centre,
-robust_z spread); the score is the largest of the four.
+robust_z spread); the score is the largest of the four. References are the deciding rows whose own token is
+generated: the first generated token's deciding row is a prompt row, scored but not a reference. The arrays carry the
+deciding rows' count, units and borrowed (see anomaly_stats). z values and norms are clipped to +-Z_CLIP.
 
 The lens reader mirrors logit_lens.lens (Translators.forward, Lens._read_tuned, final_logits) so latent_views needs
 only llm_common. Points are read one at a time, last first (its top-1 is the "final top-1"), keeping only the
@@ -24,12 +27,12 @@ import torch
 from llm_common.nodes import CACHE
 
 from latent_views import analysis
-from latent_views.anomaly import _type_vecs
+from latent_views.anomaly import Z_CLIP, _type_vecs
 from latent_views.anomaly_stats import loo_means, robust_z, stat_keys
 from latent_views.dataset import Dataset
 from latent_views.store import Store
 
-VERSION = 1
+VERSION = 2
 DRIVERS = ("settle", "flips", "step", "norm")
 
 
@@ -129,7 +132,7 @@ def _z(values: np.ndarray, keys: np.ndarray, units: np.ndarray, ref: np.ndarray)
     v[~np.isfinite(v)] = np.nan
     r = ref & np.isfinite(v)
     centre, _ = loo_means(torch.from_numpy(np.where(r, v, 0.0)), keys, units, r)
-    return robust_z(v, keys, center=centre.numpy(), ref=r)
+    return np.clip(robust_z(v, keys, center=centre.numpy(), ref=r), -Z_CLIP, Z_CLIP)
 
 
 def _nanmax(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -148,12 +151,14 @@ def score_c(rt, ds: Dataset, lens: Lens, progress: Callable[[int, int], None] = 
         out.update(settle=np.empty(0, np.int16), flips=np.empty(0, np.int16),
                    z_settle=np.empty(0, np.float32), z_flips=np.empty(0, np.float32),
                    z_step=np.empty(0, np.float32), z_norm=np.empty(0, np.float32),
-                   score=np.empty(0, np.float32), driver=np.empty(0, np.int8), sampled_not_top=np.empty(0, bool))
+                   score=np.empty(0, np.float32), driver=np.empty(0, np.int8), sampled_not_top=np.empty(0, bool),
+                   count=np.empty(0, np.int32), units=np.empty(0, np.int32), borrowed=np.empty(0, bool))
         return out
     types = ds.tokens.token_id[dec]
     units = ds.holdout_of_row()[dec]
-    ref = np.ones(n, bool)
-    keys = stat_keys(types, units, _type_vecs(ds, ds.tokens.token_id)).key
+    ref = ds.generated()[dec]
+    sk = stat_keys(types, units, _type_vecs(ds, ds.tokens.token_id), ref)
+    keys = sk.key
     final_rank = np.zeros((n, P), np.int32)
     z_step = np.full(n, np.nan); z_norm = np.full(n, np.nan)
     prev = None
@@ -161,13 +166,15 @@ def score_c(rt, ds: Dataset, lens: Lens, progress: Callable[[int, int], None] = 
         for done, k in enumerate(range(P - 1, -1, -1)):
             cur = ds.layer(k)[dec]
             nrm = np.linalg.norm(cur, axis=1).astype(np.float64)
-            out["norm"][:, k] = nrm
-            z_norm = _nanmax(z_norm, _z(nrm, keys, units, ref))
+            out["norm"][:, k] = np.clip(nrm, -Z_CLIP, Z_CLIP)
+            if k >= 1:
+                z_norm = _nanmax(z_norm, _z(nrm, keys, units, ref))
             if prev is not None:
                 with np.errstate(divide="ignore", invalid="ignore"):
                     st = np.linalg.norm(prev - cur, axis=1) / nrm
                 out["step"][:, k] = st
-                z_step = _nanmax(z_step, _z(st, keys, units, ref))
+                if k >= 1:   # step k is point k -> k + 1
+                    z_step = _nanmax(z_step, _z(st, keys, units, ref))
             prev = cur
             for i in range(0, n, batch):
                 h = torch.from_numpy(cur[i:i + batch]).to(rt.dev)
@@ -191,7 +198,8 @@ def score_c(rt, ds: Dataset, lens: Lens, progress: Callable[[int, int], None] = 
     out.update(settle=settle, flips=flips, z_settle=z_settle.astype(np.float32), z_flips=z_flips.astype(np.float32),
                z_step=z_step.astype(np.float32), z_norm=z_norm.astype(np.float32), score=score,
                driver=np.where(allnan, -1, filled.argmax(1)).astype(np.int8),
-               sampled_not_top=ds.tokens.token_id[rows] != out["top1"][:, -1])
+               sampled_not_top=ds.tokens.token_id[rows] != out["top1"][:, -1],
+               count=sk.count.astype(np.int32), units=sk.units.astype(np.int32), borrowed=sk.borrowed)
     return out
 
 

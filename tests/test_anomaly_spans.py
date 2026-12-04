@@ -25,7 +25,8 @@ def _b(ds, peaks=None, **over):
     z[:, 1:] = peak[:, None] * 0.5
     z[:, -1] = peak
     b = {"rows": rows, "z": z, "peak": peak, "count": np.full(len(rows), 7, np.int32),
-         "borrowed": np.zeros(len(rows), bool), "peak_h1": peak.copy(), "peak_h2": peak.copy()}
+         "units": np.full(len(rows), 6, np.int32), "borrowed": np.zeros(len(rows), bool),
+         "peak_h1": peak.copy(), "peak_h2": peak.copy()}
     b.update(over)
     return b
 
@@ -46,7 +47,8 @@ def _c(ds, scores=None, lens="tuned"):
     return {"rows": rows, "top1": np.full((n, P), 5, np.int32), "entropy": np.full((n, P), 1.5, np.float16),
             "norm": np.ones((n, P), np.float16), "step": np.ones((n, P - 1), np.float16),
             "settle": np.full(n, 2, np.int16), "score": score, "driver": np.full(n, 1, np.int8),
-            "sampled_not_top": np.zeros(n, bool), "lens": lens}
+            "sampled_not_top": np.zeros(n, bool), "count": np.full(n, 11, np.int32),
+            "units": np.full(n, 5, np.int32), "borrowed": np.zeros(n, bool), "lens": lens}
 
 
 def test_span_merging_bridges_one_gap(tmp_path, make_experiment):
@@ -179,3 +181,20 @@ def test_split_half_one_empty_is_zero_both_empty_unknown(tmp_path, make_experime
     assert h["agreement_unknown"] is True and h["caution"] is True
     ok = span_list(ds, _b(ds, {(0, 5): 9}), None, percentile=99.9)["header"]
     assert ok["agreement_unknown"] is False and ok["caution"] is False
+
+
+def test_span_c_count(tmp_path, make_experiment):
+    _, _, ds = _ds(tmp_path, make_experiment, n_gen=8, samples=1)
+    t = ds.tokens
+    b = _b(ds, {(0, 4): 9})
+    b["units"][(t.run[b["rows"]] == 0) & (t.pos[b["rows"]] == 4)] = 3
+    c = _c(ds, {(1, 5): 9})
+    at = (t.run[c["rows"]] == 1) & (t.pos[c["rows"]] == 5)
+    c["count"][at] = 2; c["borrowed"][at] = True
+    by = {(s["run"], s["start"]): s for s in span_list(ds, b, c, percentile=99.9)["spans"]}
+    assert by[(1, 5)]["c_count"] == 2 and by[(1, 5)]["c_borrowed"] is True
+    assert by[(0, 4)]["c_count"] == 11 and by[(0, 4)]["c_borrowed"] is False
+    assert by[(0, 4)]["units"] == 3 and by[(1, 5)]["units"] == 6
+    for s in span_list(ds, b, None, percentile=99.9)["spans"]:
+        assert s["c_count"] is None and s["c_borrowed"] is False
+    json.dumps(by[(1, 5)])

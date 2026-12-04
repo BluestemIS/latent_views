@@ -1577,10 +1577,36 @@ def compute_b(store, eid):
     save_b(store, eid, score_b(ds), ds)
 
 
+def save_c_by_hand(store, eid, rt):
+    """C arrays by hand (no lens): one token with the lowest B peak gets a C score far above the rest."""
+    import numpy as np
+    from latent_views import depth_profile
+    from latent_views.anomaly import load_b
+    from latent_views.dataset import Dataset
+    ds = Dataset.open(store, eid)
+    b = load_b(store, eid, ds)[1]
+    rows = b["rows"]
+    n, P = len(rows), ds.n_points
+    score = np.full(n, 0.1, np.float32)
+    score[int(np.nanargmin(b["peak"]))] = 50.0
+    arrays = {"rows": rows, "deciding": rows - 1, "top1": np.zeros((n, P), np.int32),
+              "top1_p": np.ones((n, P), np.float16), "entropy": np.ones((n, P), np.float16),
+              "norm": np.ones((n, P), np.float16), "step": np.ones((n, P - 1), np.float16),
+              "settle": np.full(n, P - 1, np.int16), "flips": np.zeros(n, np.int16),
+              "z_settle": score, "z_flips": score, "z_step": score, "z_norm": score, "score": score,
+              "driver": np.full(n, 3, np.int8), "sampled_not_top": np.zeros(n, bool),
+              "count": np.full(n, 4, np.int32), "units": np.full(n, 3, np.int32), "borrowed": np.ones(n, bool)}
+    kind = "tuned" if depth_profile._lens_mtime(rt) is not None else "logit"
+    depth_profile.save_c(store, eid, arrays, ds, rt, depth_profile.Lens(kind))
+
+
 def test_anomalies_tab(browser, synthetic_store):
     store, eid, _ = synthetic_store
     compute_b(store, eid)
-    app = server.make_app(stub_rt(), store)
+    rt = stub_rt()
+    rt.tok.decode = lambda ids: f"w{ids[0]}"
+    save_c_by_hand(store, eid, rt)
+    app = server.make_app(rt, store)
 
     def act(pg, url, w):
         reset_labels(pg, url, eid)
@@ -1592,6 +1618,8 @@ def test_anomalies_tab(browser, synthetic_store):
         pg.wait_for_function("document.getElementById('an-status').textContent !== '' || window.__lv.anRows > 0")
         pg.wait_for_selector("#an-table tbody tr")
         assert pg.locator("#an-table tbody tr").count() >= 1
+        c_rows = pg.locator("#an-table tbody tr", has_text="· C 4b")
+        assert c_rows.count() >= 1 and c_rows.first.locator("td").nth(3).inner_text() in ("C", "B+C")
         head = pg.inner_text("#an-head")
         assert "overlap" in head or "agreement" in head
         assert "How to read this" in pg.inner_text("#an-note")
