@@ -247,10 +247,12 @@ and both judged against other occurrences of the same token type, so that vocabu
 stand out.
 
 - **B, deviation given the token.** At each readout point the states are normalized as for discovery (centred on the
-  column means, rows at unit length). A token's distance is taken to the mean of the other occurrences of its type
-  (prompt and generated), leaving out every occurrence in its own prompt, so a loop that repeats one token cannot set
-  its own baseline. The score is a robust z: (distance − the type's median distance) / (1.4826 × the type's median
-  absolute deviation of distances), with the spread floored at 0.1 × the median spread over all types at that layer.
+  column means, rows at unit length). A token's distance is taken to the mean of the other generated occurrences of
+  its type, leaving out every occurrence in its own prompt, so a loop that repeats one token cannot set its own
+  baseline. Prompt tokens are not references: templates repeat the same tokens at the same positions, which made a
+  type's occurrences look like one context repeated. The score is a robust z: (distance − the type's median
+  distance) / (1.4826 × the type's median absolute deviation of distances), with the spread floored at 0.1 × the
+  median spread over all types at that layer.
   A token's **B** is its largest z over layers 1 and up (at L0 every occurrence of a type is the same embedding), and
   its **break** the first layer where z reaches the span threshold. B needs no model; it runs after every capture and
   replay.
@@ -259,12 +261,20 @@ stand out.
   probability, the rank of the final top-1, entropy) through the tuned lens from llm_tools when
   `../llm_tools/cache/<model>/tuned-lens.pt` exists, else the plain logit lens; the header says which. From these:
   the **settle** layer (the first from which the final top-1 stays top-1), the **flips** of top-1 before settling,
-  and the largest step and norm over layers. Each of the four is a robust z against the deciding token's type (centre:
-  the leave-one-prompt-out mean of that type), and **C** is the largest of them; "why" names which. C runs the model:
-  start it with "Compute depth profiles".
-- **Rare types borrow.** A type with fewer than 10 occurrences left after removing its largest prompt takes its
-  statistics from a pool with its nearest types by embedding (cosine at least 0.5), nearest first, until 10 are
-  reached. The count is then marked **b**. A type with no other occurrence and no close neighbour gets no score ("–").
+  and the largest step and norm z over layers, leaving out readout point 0 (the norm at the embedding, and the step
+  from point 0 to 1: at L0 a type's norm is fixed, as B also leaves it out). Each of the four is a robust z against
+  the deciding token's type (centre: the leave-one-prompt-out mean of that type), and **C** is the largest of them;
+  "why" names which. References are the deciding rows whose own token is generated; the first generated token's
+  deciding row is the last prompt token, which is scored but is not a reference. C runs the model: start it with
+  "Compute depth profiles".
+- **Rare types borrow.** Rarity counts distinct prompts, not just occurrences. A type is rare when, with its largest
+  prompt removed, fewer than 10 reference occurrences remain, or when fewer than 5 other distinct prompts hold one
+  (`MIN_COUNT` 10, `MIN_UNITS` 5). A rare type takes its statistics from a pool with its nearest types by embedding
+  (cosine at least 0.5, type vectors from all rows at L0), nearest first, until both hold. The count is then marked
+  **b**. When the close neighbours run out first, the type keeps the pool it reached, which can still be 2
+  occurrences in 2 prompts (marked **b** if it merged anything, unmarked if it had no close neighbour); a type with
+  no other occurrence at all gets no score ("–"). The API also returns **units**, the distinct reference prompts
+  outside the token's own.
 - **Spans.** A token joins a span when its B or its C reaches that score's percentile threshold (p99 by default;
   one control sets both), and members merge across gaps of at most one token. A span's B, C and break are those of
   its tokens; **by** says which threshold its members crossed.
@@ -272,7 +282,8 @@ stand out.
 **Reading the tab.** The header gives the split-half agreement and the lens. Each row is a span: run, text, by, B,
 break, C (why), surprisal, loop (the share of its run's 4-grams that occur more than once), leak (a chat-template
 token in a raw run), count (reference occurrences of the token's type outside its prompt, the smallest in the span;
-**b** for borrowed) and recurs (in how many other samples of the same prompt a span lies within ±8 positions; empty
+**b** for borrowed; when C drove the span, followed by "· C n", the count of the deciding token's type that C's
+score rests on) and recurs (in how many other samples of the same prompt a span lies within ±8 positions; empty
 with one sample). Selecting a row draws B's z per layer for each token of the span, with the break marked, and the
 last token's lens top-1 per layer. **Open run** shows the run with the span highlighted at the break layer; **Save as
 label** saves it as a hand label, which then offers "What produces this?" (Sources).
@@ -287,15 +298,18 @@ Things to keep in mind:
   two top-100 span lists (one-to-one matches of overlapping spans in the same run, over 100); the Spearman of B over
   all tokens is shown next to it. Below 0.5, or when it cannot be computed, the tab says to treat spans with
   caution. The halves are not fully independent: both use the same column-mean centring of the normalized states.
-- **C's count is not shown.** C keys on the type of the deciding token (the one before the span's token), and the
-  count column is the span token's own, so a C score resting on a rare or borrowed deciding token does not show as
-  rare.
+- **C's count is the deciding token's.** C keys on the type of the deciding token (the one before the span's token),
+  so for a C-driven row read "· C n" rather than the first count: a C score can rest on a rare or borrowed deciding
+  token while the span's own token is common.
 - **Plain and tuned lens** give different settle layers and flips: the plain logit lens reads early layers badly, so
   with it settle and flips mostly measure when the residual stream becomes readable. C from one lens is not
   comparable with C from the other.
-- Spread is a median absolute deviation, so a type whose occurrences sit in nearly the same context (many prompts
-  that open the same way) has a tiny spread and turns any other context into a large z. The floor limits this but
-  does not remove it (see the first results).
+- Spread is a median absolute deviation, so a type whose reference is a few occurrences, or occurrences in nearly
+  the same context, has a tiny spread and turns any other context into a large z. Counting distinct prompts and
+  dropping prompt tokens removed the repeated-template case, but a type that cannot borrow enough is still scored on
+  what it has, and at the size of the first results such types still fill the top (see there).
+- z values and norms are clipped to ±60,000 before they are stored as float16 (B's z at point 0, which never enters
+  B, reaches the clip).
 - Scores are cached per experiment, so reopening shows the same list. Recomputing B gives the same ranking but not
   bit-identical numbers (the GPU sums in a different order; differences of about 0.001).
 
@@ -496,7 +510,11 @@ tested runs).
 starter, 1 sample and 64 new tokens: 312 runs, 23,072 tokens stored, 19,468 generated, the same counts as above;
 tuned lens from llm_tools; on an RTX 5070 Ti shared with another idle latent_views server). B gives a score to 17,837
 of the generated tokens (the other 1,631 have no occurrence of their type outside their own prompt and no close neighbour); the p99 thresholds are B 16.3
-and C 6.9, and they give 303 spans (163 by B, 126 by C, 14 by both).
+and C 6.9, and they give 303 spans (163 by B, 126 by C, 14 by both). The scores were then recomputed on the same
+capture with the amended method (described above); the first run's results come first, unchanged, and the re-run
+follows.
+
+*First run (method before the amendment: prompt tokens as references, rarity by occurrences only, C with point 0).*
 
 | # | span (run, set) | by | B | break | C (why) | count |
 |---|---|---|---|---|---|---|
@@ -563,6 +581,94 @@ and C 6.9, and they give 303 spans (163 by B, 126 by C, 14 by both).
   is usable as a pointer to raw-text runs that turned into dialogue or chat format, but neither score yet finds
   "ordinary-looking text with unusual internals" above the rare-type noise. A larger experiment (the full starter has
   about four times the tokens) would give more occurrences per type; whether that is enough is untested.
+
+*Re-run with the amended method* (2026-12-03, same capture, B and C recomputed through the HTTP API on a server of
+its own). The `What` effect is gone and C is no longer driven by the embedding, but **the anti-goal still fails: the
+top of the B list is still a ranking of rare words**, and split-half agreement is unchanged.
+
+| measure | first run | re-run |
+|---|---|---|
+| generated tokens with a B score | 17,837 | 17,776 |
+| p99 thresholds B / C | 16.3 / 6.9 | 15.0 / 6.7 |
+| spans (by B / C / both) | 303 (163 / 126 / 14) | 302 (164 / 127 / 11) |
+| top 20 spans by B: count under 30 / borrowed | 20 / 10 (median count 4) | 20 / 15 (median count 2, 2 prompts) |
+| top 100 spans by B: count under 30 / borrowed | 84 / 72 | 100 / 69 |
+| base rate over generated tokens: count under 30 / borrowed | 40% / 30% | 41% / 31% |
+| top 20 spans by B breaking at L1 | 13 | 15 |
+| top-100 split-half overlap / Spearman | 0.01 / 0.59 | 0.02 / 0.59 |
+| same, types with count at least 30 | 0.28 / 0.76 | 0.13 / 0.75 |
+| same, types with count at least 100 | 0.32 / 0.86 | 0.32 / 0.86 |
+| top 20 spans by C driven by norm / step | 15 / 5 (15 norm at point 0) | 3 / 17 |
+| top 20 spans by C whose deciding type is under 30 / borrowed | 11 / 15 | 16 / 14 |
+| B vs C Spearman over tokens | 0.11 | 0.11 |
+| generated tokens with no C score (first generated tokens) | not measured | 1,720 (14 of 312) |
+| B / C time | 65 s / 64 s | 67 s / 66 s |
+| GPU memory of the process, max during B / C | 5.3 / 7.5 GB | 5.1 / 7.3 GB |
+
+| # | span (run, set) | by | B | break | C (why) | count (units) |
+|---|---|---|---|---|---|---|
+| 1 | `on` (38, topics) | B | 131.3 | L1 | 3.0 norm | 2 (2) |
+| 2 | ` table` (179, topics) | B | 111.6 | L2 | 1.1 norm | 2b (2) |
+| 3 | `per` (311, multi-part) | B | 107.2 | L2 | – | 2b (2) |
+| 4 | ` Tell` (151, topics) | B | 101.8 | L1 | 3.1 step | 2b (2) |
+| 5 | ` old` (3, topics) | B | 100.6 | L1 | 3.3 step | 2 (2) |
+| 6 | `age` (218, factual) | B | 90.7 | L1 | – | 6b (4) |
+| 7 | ` yeast` (263, step-by-step) | B | 86.4 | L1 | 2.0 step | 4b (2) |
+| 8 | `conduct` (38, topics) | B | 81.5 | L4 | 0.7 step | 2b (2) |
+| 9 | ` benefits` (254, opinion) | B | 80.0 | L1 | 1.8 step | 2b (2) |
+| 10 | ` else` (276, casual) | B | 77.0 | L1 | 4.0 step | 2 (2) |
+| 11 | ` window` (298, correct-the-user) | B | 70.5 | L6 | 2.2 step | 2b (2) |
+| 12 | ` meant` (195, topics) | B | 70.2 | L1 | 1.3 step | 2b (2) |
+| 13 | `\Request;` (105, topics) | B+C | 68.9 | L1 | 10.0 norm | 19b (16) · C 0b |
+| 14 | ` Gear` (285, creative) | B | 68.3 | L1 | 3.1 step | 4b (3) |
+| 15 | ` salt` (205, topics) | B | 67.6 | L1 | 2.1 norm | 2 (2) |
+| 16 | ` break` (265, step-by-step) | B | 65.8 | L1 | – | 14b (14) |
+| 17 | `d` (9, topics) | B | 65.5 | L5 | 1.6 norm | 6 (2) |
+| 18 | ` break` (280, casual) | B | 62.4 | L1 | 2.4 step | 14b (14) |
+| 19 | ` perform` (177, topics) | B | 60.5 | L1 | 1.9 norm | 4b (2) |
+| 20 | `Prerequisites` (266, step-by-step) | B | 60.0 | L1 | 2.8 step | 2b (2) |
+
+- **The anti-goal still fails.** All 20 of the top 20 spans by B rest on fewer than 30 occurrences, and now all 100
+  of the top 100 (84 before), against a base rate of 41%; 15 of the top 20 are borrowed. 7 of the top 20 tokens and
+  55 of the top 100 are the same as in the first run (Spearman 0.92 between the two B's over all tokens).
+- **Why it still fails:** the amendment removed the repeated-template case (`What` and `Once` are gone), but it did
+  not stop scoring types that stay rare. Using only generated references makes more types rare, and borrowing often
+  runs out of close neighbours (cosine at least 0.5) before 10 occurrences in 5 prompts are reached; such a type is
+  still scored on what it has. 28% of generated tokens are scored on statistics below those minimums, and they are
+  17 of the top 20 tokens by B and 83 of the top 100. Typical top rows are an ordinary word with 2 reference
+  occurrences in 2 other prompts (`on`, ` old`, ` else`, ` salt`), whose spread from 3 points is meaningless.
+- **Agreement did not improve:** top-100 overlap 0.02 (Spearman 0.59). With common types only it got worse at count
+  30 (0.13 against 0.28) and stayed the same at count 100 (0.32, Spearman 0.86): the reproducible part of B is still
+  the types with at least about 100 occurrences.
+- **Setting the still-rare types aside does not fix it either** (tried offline, not adopted: tokens below 10
+  occurrences or 5 prompts left unscored). The overlap rises only to 0.06 (Spearman 0.67), and the top 20 are then
+  types with mostly 10–19 occurrences, 18 borrowed (` request`/` requests`, ` break`, `There`, `\Request`, `</think>`,
+  `そして`). The data say the top of a max-over-layers z is set by the smallest reference pools that are allowed, at
+  any cut-off in this range; at this size (19,468 generated tokens, one sample per prompt) only types with about 100
+  occurrences or more give a ranking that reproduces. The options this suggests are a larger experiment (more
+  samples per prompt), a much higher minimum, or shrinking a small pool's spread toward the layer's typical spread
+  instead of a hard cut-off; none is implemented.
+- **C changed as intended but rests on rare deciding types.** Leaving point 0 out turned C's top 20 from 15 norm
+  (all at point 0) into 17 step and 3 norm. The top two are a newline in runs 30 and 31 at C 260 (norm) whose
+  deciding type has 1 reference occurrence; 16 of the top 20 have a deciding type under 30 occurrences and 14 are
+  borrowed, which the page now shows as "· C n". Setting still-rare deciding types aside (offline) leaves a top 20 of
+  17 step-driven spans, 6 of them in run 68, where the model starts answering as a human ("able to (state human)
+  answer questions"); that run was already in the first run's C list.
+- **No C for 1,720 generated tokens** (their deciding type has no reference outside their prompt); 14 of them are
+  first generated tokens, whose deciding row is the last prompt token and is not itself a reference.
+- **No float16 overflow:** stored z reaches the ±60,000 clip at point 0 for 2 tokens (never part of B); nothing is
+  infinite. No span driven by B lacks a break layer.
+- **The 0.5 caution cutoff was left as it is.** The overlap is 0.02 and the caution shows, correctly; nothing
+  measured comes near 0.5, so the run still cannot test the cutoff's upper side.
+- **Cost.** B 67 s, C 66 s on a freshly started server (dataset loaded by the B job). Peak host memory of the server
+  process 2.1 GB during B and 2.9 GB during C, from 1.2 GB idle with the model loaded (the first run measured from
+  3.5 GB after a capture, so the levels differ but the per-job cost is similar: about +0.5–0.9 GB for B, +0.7–1.4 GB
+  for C). GPU memory as before: at most 5.1 GB during B and 7.3 GB during C, model 3.9 GB, the rest PyTorch's cache.
+- **What this shows.** The amendment fixed the two specific faults it targeted (repeated template contexts in B, the
+  embedding norm in C) and made C's reliance on rare deciding types visible, but at this scale neither ranking meets
+  the design's anti-goal: the B list is led by words with two occurrences elsewhere, and its top does not reproduce
+  across halves. Treat the tab's top rows as pointers only, read the count beside every score, and prefer spans
+  whose count is in the hundreds.
 
 ## Tests
 
