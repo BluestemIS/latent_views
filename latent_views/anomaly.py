@@ -3,7 +3,8 @@ type (other prompts only), per readout point, as a robust z-score.
 
 Space: analysis.normalize of each readout point. Type statistics: leave-one-holdout-unit-out means over all rows
 (prompt and generated) with the same key (see anomaly_stats). Score: robust z (median centre, MAD spread, floored) of
-the distance to that mean, computed over all rows of a key, reported for generated rows. Column 0 is stored but the
+the distance to that mean, with centre, spread and floor taken from the reference rows of a key only (all rows for the
+full reference, one half's rows for a half), reported for generated rows. Column 0 is stored but the
 peak takes k >= 1 only (at L0 every occurrence of a type is identical). Three references are computed in one pass
 over the layers: all rows, and rows of each random half of the holdout units (for split-half agreement).
 """
@@ -80,7 +81,7 @@ def score_b(ds: Dataset, progress: Callable[[int, int], None] = lambda d, t: Non
             mean, ok = loo_means(Xn, keys[n].key, units, r)
             dist = torch.linalg.norm(Xn - mean, dim=1).cpu().numpy().astype(np.float64)
             dist[~ok] = np.nan
-            z[n][:, k] = robust_z(dist, keys[n].key)[gen]
+            z[n][:, k] = robust_z(dist, keys[n].key, ref=r)[gen]
         del Xn
         progress(k + 1, P)
     full = keys["all"]

@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from latent_views.anomaly_stats import loo_means, robust_z, stat_keys
+from latent_views.anomaly_stats import MAD, loo_means, robust_z, stat_keys
 
 
 def test_common_type_keeps_own_key():
@@ -102,3 +102,12 @@ def test_loo_means_sparse_pairs_at_scale():
             np.testing.assert_allclose(mean[i].numpy(), X[torch.from_numpy(sel)].mean(0).numpy(), atol=1e-5)
         else:
             assert torch.isnan(mean[i]).all()
+
+
+def test_robust_z_ref_sets_centre_spread_and_floor_from_ref_rows_only():
+    keys = np.zeros(8, int)
+    v = np.array([1., 2., 3., 4., 5., 100., -50., 70.])
+    ref = np.array([1, 1, 1, 1, 1, 0, 0, 0], bool)
+    z = robust_z(v, keys, ref=ref)
+    np.testing.assert_allclose(z, robust_z(v[:5], keys[:5]).tolist() + [(x - 3) / (MAD * 1.0) for x in v[5:]])
+    assert np.allclose(robust_z(v, keys), robust_z(v, keys, ref=np.ones(8, bool)))

@@ -139,15 +139,19 @@ def _group_median(values: np.ndarray, kinv: np.ndarray, nk: int) -> np.ndarray:
 
 
 def robust_z(values: np.ndarray, keys: np.ndarray, center: np.ndarray | None = None,
-             floor_scale: float = SPREAD_FLOOR) -> np.ndarray:
-    """(value - center) / spread per key; center defaults to the key's median, NaN values stay NaN."""
+             floor_scale: float = SPREAD_FLOOR, ref: np.ndarray | None = None) -> np.ndarray:
+    """(value - center) / spread per key; center defaults to the key's median, NaN values stay NaN.
+
+    ref (bool mask, default all rows): only these rows set each key's median, spread and the spread floor; every
+    row is still scored with them."""
     values = np.asarray(values, float); keys = np.asarray(keys)
     uk, kinv = np.unique(keys, return_inverse=True)
     nk = len(uk)
+    ref = np.ones(len(values), bool) if ref is None else np.asarray(ref, bool)
     if center is None:
-        center = _group_median(values, kinv, nk)[kinv]
+        center = _group_median(np.where(ref, values, np.nan), kinv, nk)[kinv]
     dev = values - np.asarray(center, float)
-    spread = MAD * _group_median(np.abs(dev), kinv, nk)
+    spread = MAD * _group_median(np.where(ref, np.abs(dev), np.nan), kinv, nk)
     floor = floor_scale * np.nanmedian(spread) if np.isfinite(spread).any() else 0.0
     spread = np.maximum(spread, floor)
     s = spread[kinv]

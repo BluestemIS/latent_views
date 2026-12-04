@@ -83,3 +83,23 @@ def test_cache_status(synthetic_store, make_experiment):
     sig["signature"]["n_tokens"][0] += 1
     (store.cache_dir(eid) / "anomaly-b.json").write_text(json.dumps(sig))
     assert load_b(store, eid, ds)[0] == "stale"
+
+
+def test_split_half_reference_ignores_other_half(tmp_path, make_experiment):
+    store = Store(tmp_path); eid, _ = make_experiment(store, offset=0.0, samples=2, n_gen=6)
+    _type_component(store, eid)
+    a = score_b(Dataset.open(store, eid))
+    ds = Dataset.open(store, eid)
+    from latent_views.anomaly import halves
+    h1 = halves(ds)
+    h2_rows = np.flatnonzero(~h1)
+    n, d = store.meta(eid)["n_tokens"], store.meta(eid)["d_model"]
+    for k in range(1, store.meta(eid)["n_points"]):   # reverse half-2's states among half-2 rows: same column mean
+        m = np.memmap(store.root / eid / "states" / f"L{k}.bin", np.float16, "r+", shape=(n, d))
+        m[h2_rows] = m[h2_rows[::-1]].copy()
+        m.flush()
+    b = score_b(Dataset.open(store, eid))
+    in_h1 = h1[a["rows"]]
+    assert in_h1.any()
+    np.testing.assert_allclose(b["peak_h1"][in_h1], a["peak_h1"][in_h1], rtol=1e-4, equal_nan=True)
+    assert not np.allclose(b["peak"][in_h1], a["peak"][in_h1], equal_nan=True)
