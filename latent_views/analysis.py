@@ -53,7 +53,12 @@ def pca(X: np.ndarray, k: int = 3) -> tuple[np.ndarray, np.ndarray, np.ndarray, 
         return z((0, k), np.float32), z((k, d), np.float32), z(d, np.float32), z(k, np.float32)
     mean = X.mean(0, dtype=np.float64).astype(np.float32)
     Xc = X - mean
-    if n > d:
+    if n > d and DEVICE != "cpu":
+        Xtc = torch.from_numpy(Xc).to(DEVICE)
+        eig_t, V_t = torch.linalg.eigh((Xtc.T @ Xtc).double())
+        eig = eig_t.flip(0).cpu().numpy()
+        V = V_t.flip(1).T.cpu().numpy()
+    elif n > d:
         eig, V = np.linalg.eigh((Xc.T @ Xc).astype(np.float64))
         eig, V = eig[::-1], V[:, ::-1].T
     else:
@@ -169,7 +174,8 @@ def _diff_means(X: np.ndarray, Y: np.ndarray, TR: np.ndarray) -> np.ndarray:
 
 
 def separability(X: np.ndarray, y: np.ndarray, groups: np.ndarray, splits: int = 10, seed: int = 0,
-                 max_rows: int = MAX_ROWS, method: Literal["auto", "logistic", "diff_means"] = "auto") -> dict:
+                 max_rows: int = MAX_ROWS, method: Literal["auto", "logistic", "diff_means"] = "auto",
+                 _Xt: torch.Tensor | None = None) -> dict:
     """Held-out balanced accuracy of a linear classifier telling y from ~y, holding out whole groups:
     {"acc", "std" (over splits), "control" (the same classifier on shuffled training labels), "n" (rows used),
     "splits", "method"}. When either class spans fewer than 2 groups, or no split leaves both classes in training and
@@ -212,7 +218,9 @@ def separability(X: np.ndarray, y: np.ndarray, groups: np.ndarray, splits: int =
     if method == "diff_means":
         return _summary(_diff_means(X, Y, TR), y, TE, n, method)
     M = np.where(TR, np.where(Y, 0.5 / (Y & TR).sum(0), 0.5 / (~Y & TR).sum(0)), 0.0)
-    Xt = torch.from_numpy(np.ascontiguousarray(X, np.float32)).to(DEVICE)
+    Xt = (_Xt[torch.from_numpy(idx).to(_Xt.device)] if _Xt is not None and len(idx) < len(_Xt)
+          else _Xt if _Xt is not None
+          else torch.from_numpy(np.ascontiguousarray(X, np.float32)).to(DEVICE))
     trt = torch.from_numpy(~TE).to(DEVICE, torch.float32)
     cnt = trt.sum(0)[:, None]
     shift = Xt.mean(0)  # center first so the moments below do not lose precision to large means
@@ -234,13 +242,16 @@ def _summary(pred: np.ndarray, y: np.ndarray, TE: np.ndarray, n: int, method: st
             "control": float(np.mean(ctrls)), "n": n, "splits": S, "method": method}
 
 
-def _points(ds: Dataset, X: np.ndarray, mode: Mode) -> dict:
+def _points(ds: Dataset, X: np.ndarray, mode: Mode, gen: np.ndarray | None = None,
+            holdout: np.ndarray | None = None) -> dict:
     """The points of one mode at a layer: P [n, d], rows (token row index or run id), set id per point, held-out
     group per point (Dataset.holdout_of_row), and per hand label a bool per point (run mode: True when at least half
     of the run's generated tokens are labelled)."""
-    t, gen = ds.tokens, ds.generated()
+    t = ds.tokens
+    if gen is None:
+        gen = ds.generated()
     rows = np.flatnonzero(gen)
-    groups = ds.holdout_of_row()[rows]
+    groups = (ds.holdout_of_row() if holdout is None else holdout)[rows]
     masks = [ds.label_mask(lab)[rows] for lab in ds.labels]
     if mode == "token":
         return dict(P=X[rows], rows=rows, sets=t.set[rows], groups=groups, labels=masks)
@@ -258,12 +269,17 @@ def _set_scores(ds: Dataset, pts: dict, mode: Mode) -> dict[str, dict]:
     method = "diff_means" if mode == "run" else "auto"
     out: dict[str, dict] = {}
     names = [s.name for s in ds.sets]
-    if len(names) == 2:
-        s = separability(P, sets == 0, groups, method=method)
+    Pt = torch.from_numpy(np.ascontiguousarray(P, np.float32)).to(DEVICE) if (method != "diff_means" and len(P)) else None
+    if len(names) == 2 and names[0] != names[1]:
+        s = separability(P, sets == 0, groups, method=method, _Xt=Pt)
         out[names[0]], out[names[1]] = s, dict(s)
     else:
+        by_name: dict[str, list[int]] = {}
         for i, name in enumerate(names):
-            out[name] = separability(P, sets == i, groups, method=method)
+            by_name.setdefault(name, []).append(i)
+        for name, idxs in by_name.items():
+            mask = sets == idxs[0] if len(idxs) == 1 else np.isin(sets, idxs)
+            out[name] = separability(P, mask, groups, method=method, _Xt=Pt)
     return out
 
 
@@ -305,6 +321,8 @@ def label_scores(ds: Dataset, k: int, mode: Mode) -> dict[str, dict]:
 def direction(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, float]:
     """(unit vector along mean(X[y]) - mean(X[~y]) [d] float32, projection of the midpoint of the two means)."""
     y = np.asarray(y, bool)
+    if not y.any() or y.all():
+        return np.zeros(X.shape[1], np.float32), 0.0
     a, b = X[y].mean(0, dtype=np.float64), X[~y].mean(0, dtype=np.float64)
     diff = a - b
     norm = np.linalg.norm(diff)
@@ -383,12 +401,13 @@ def regions(X: np.ndarray, set_ids: np.ndarray, coords: np.ndarray | None = None
     return out
 
 
-def layer_view(ds: Dataset, k: int, mode: Mode, prev_components: np.ndarray | None) -> dict:
+def layer_view(ds: Dataset, k: int, mode: Mode, prev_components: np.ndarray | None,
+               gen: np.ndarray | None = None, holdout: np.ndarray | None = None) -> dict:
     """The map at readout point k: "coords" (float32 [3 * n], x y z per point), "rows" (token row indices in token
     mode, run ids in run mode; runs without generated tokens are absent), "var_ratio" [3], "components" [3, d] (sign
     aligned to prev_components), "scores" (the set part of layer_scores: independent of the hand labels, so a label
     change leaves the view valid; see label_scores), "regions" (atlas experiments, else None)."""
-    pts = _points(ds, ds.layer(k), mode)
+    pts = _points(ds, ds.layer(k), mode, gen=gen, holdout=holdout)
     coords, comps, _, var = pca(pts["P"], 3)
     aligned = align_signs(prev_components, comps)
     coords = coords * np.where((aligned * comps).sum(1) < 0, -1, 1).astype(np.float32)
@@ -434,6 +453,8 @@ def analyse(ds: Dataset, store: Store, eid: str,
     cache = store.cache_dir(eid)
     prev: dict[str, np.ndarray | None] = {"token": None, "run": None}
     scores: dict[str, list] = {"token": [], "run": []}
+    gen = ds.generated()
+    holdout = ds.holdout_of_row()
     div = index = None
     if len(ds.sets) == 2:
         _, gp = _generated_positions(ds)
@@ -441,7 +462,7 @@ def analyse(ds: Dataset, store: Store, eid: str,
         div = np.full((ds.n_points, len(index)), np.nan, np.float32)
     for k in range(ds.n_points):
         for mode in ("token", "run"):
-            v = layer_view(ds, k, mode, prev[mode])
+            v = layer_view(ds, k, mode, prev[mode], gen=gen, holdout=holdout)
             prev[mode] = v["components"]
             scores[mode].append(v["scores"])
             save_view(cache, mode, k, v)

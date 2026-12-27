@@ -130,14 +130,15 @@ def test_compare_clusters_cost_and_unscored_ranking(tmp_path, monkeypatch):
     orig = rep.layer
     rep.layer = lambda k: (loads.append(k), orig(k))[1]
     calls = []
-    real = comparison.separability
-    monkeypatch.setattr(comparison, "separability", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
+    real = comparison._diff_means
+    monkeypatch.setattr(comparison, "_diff_means", lambda X, Y, TR: (calls.append((X.shape[0], Y.shape[1])), real(X, Y, TR))[1])
     src = {"layers": [[cl(0, r_has), cl(1, r_read), cl(2, r_new), cl(3, r_one)]]}
     out = compare_clusters(src, {"layers": [[cl(0, r_has)], [], []]}, rep, 0)
     by = {c["id"]: c for c in out["clusters"]}
     assert [c["verdict"] for c in out["clusters"]] == ["new", "unscored", "readable", "has"]
     assert by[0]["readable"] is None
-    assert len(calls) == 3 * (rep.n_points - 1)  # the has cluster is never scored, nor layer 0
+    assert len(calls) == rep.n_points - 1  # batched: one _diff_means call per layer >= 1
+    assert all(cols == 2 * 10 * 2 for _, cols in calls)  # only r_read and r_new are scored (r_has skipped, r_one unscorable)
     assert sorted(loads) == list(range(1, rep.n_points))  # each layer loaded once
 
 

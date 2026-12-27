@@ -139,6 +139,7 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
       && prevRows.every((r, i) => r === view.rows[i]);
     let target = null;
     if (sameRows && !reducedMotion()) { target = pos; pos = Float32Array.from(prevPos); }
+    pointsGeo.dispose(); // release previous WebGL VBOs before binding new BufferAttributes
     pointsGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     pointsGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     pointsGeo.computeBoundingSphere();
@@ -152,6 +153,7 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
       lp.set(pos.subarray(3 * (i - 1), 3 * i + 3), 6 * s);
       lc.set(colors.subarray(3 * (i - 1), 3 * i + 3), 6 * s);
     });
+    linesGeo.dispose();
     linesGeo.setAttribute('position', new THREE.BufferAttribute(lp, 3));
     linesGeo.setAttribute('color', new THREE.BufferAttribute(lc, 3));
     linesGeo.computeBoundingSphere();
@@ -180,6 +182,7 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
         lk.push(...at[name].toArray(), ...at[other].toArray());
       }
     }
+    linksGeo.dispose();
     linksGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(lk), 3));
     linksGeo.computeBoundingSphere();
 
@@ -226,6 +229,7 @@ export function createMap(el, { onHover = () => {}, onClick = () => {}, onLasso 
       const i = index.get(r);
       if (i !== undefined) p.push(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]);
     }
+    hlGeo.dispose();
     hlGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(p), 3));
     hlGeo.computeBoundingSphere();
     render();

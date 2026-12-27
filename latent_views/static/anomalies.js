@@ -2,7 +2,7 @@
 // token) or C (depth-profile oddity), with the text signals as columns. A row opens a depth curve of B's z per layer
 // with the break layer marked, and the last token's lens top-1 per layer. Model and user text is set with textContent.
 //
-// createAnomalies(ctx) -> {shown(), layerChanged(), experimentOpened()}. ctx carries S and helpers from app.js:
+// createAnomalies(ctx) -> {shown(), layerChanged(), experimentOpened(), jobStatus(status)}. ctx carries S and helpers from app.js:
 // api, el, svg, layerName, selectRun, saveLabels, pollJob, sourcesButton(body, cls), show(name), setLayer(k).
 
 const $ = (s) => document.querySelector(s);
@@ -27,16 +27,17 @@ const num = (x) => (x == null || !Number.isFinite(x) ? '–' : Math.abs(x) >= 10
 export function createAnomalies(ctx) {
   const { S, api, el, svg, layerName } = ctx;
   const enc = (eid) => encodeURIComponent(eid);
-  const R = { data: null, sel: null, detail: null, saved: null, running: false, cError: '', bError: '', msg: '' };
-  let seq = 0, detSeq = 0, jobSeq = 0;
+  const R = { data: null, sel: null, detail: null, saved: null, running: null, cError: '', bError: '', msg: '' };
+  let seq = 0, detSeq = 0;
 
   const opts = () => `percentile=${encodeURIComponent($('#an-percentile').value)}`;
 
   function experimentOpened() {
     const done = S.detail?.meta?.status === 'done';
     $('#tab-anomalies').hidden = !done;
-    ++seq; ++detSeq; ++jobSeq;
-    Object.assign(R, { data: null, sel: null, detail: null, saved: null, running: false, cError: '', bError: '', msg: '' });
+    ++seq; ++detSeq;
+    const keepRun = R.running && R.running.eid === S.eid ? R.running : null;
+    Object.assign(R, { data: null, sel: null, detail: null, saved: null, running: keepRun, cError: '', bError: '', msg: '' });
     render();
   }
 
@@ -75,30 +76,40 @@ export function createAnomalies(ctx) {
   // ---- computing ---------------------------------------------------------------------------------------------------
 
   async function compute(what) {
-    const eid = S.eid, my = ++jobSeq;
+    const eid = S.eid;
     R.msg = '';
     if (what === 'c') R.cError = '';
     else R.bError = '';
     try {
       await api(`api/experiments/${enc(eid)}/anomalies`, { method: 'POST', body: { what } });
     } catch (e) {
-      if (my === jobSeq && eid === S.eid) { R.msg = e.message; render(); }
+      if (eid === S.eid) { R.msg = e.message; render(); }
       return;
     }
-    R.running = what;
+    R.running = { eid, what, seen: false, since: Date.now() };
     render();
     ctx.pollJob();
-    let s = null;
-    for (let i = 0; i < 3000; i++) {
-      await new Promise((r) => setTimeout(r, 400));
-      if (my !== jobSeq || eid !== S.eid) return;
-      try { s = await api('api/job'); } catch { continue; }
-      if (!s.stage) break;
+  }
+
+  let seenEid = null;
+  async function jobStatus(s) {
+    const run = R.running;
+    if (s.stage === 'anomaly') {
+      seenEid = s.eid;
+      if (run && run.eid === s.eid) run.seen = true;
+      return;
     }
-    if (my !== jobSeq || eid !== S.eid) return;
-    R.running = false;
-    if (what === 'c' && s?.error) R.cError = s.error;
-    if (what === 'b' && s?.error) R.bError = s.error;
+    const ended = seenEid;
+    seenEid = null;
+    if (run && !run.seen && Date.now() - run.since < 1500) return; // status read before the job started
+    if (!run) {
+      if (ended != null && ended === S.eid && S.tab === 'anomalies') await load();
+      return;
+    }
+    R.running = null;
+    if (run.eid !== S.eid) return;
+    if (run.what === 'c' && s?.error) R.cError = s.error;
+    if (run.what === 'b' && s?.error) R.bError = s.error;
     await load();
     render();
   }
@@ -131,6 +142,11 @@ export function createAnomalies(ctx) {
 
   async function saveLabel(sp) {
     const name = `anomaly r${sp.run} p${sp.start}–${sp.end}`;
+    if (S.labels.some((l) => l.name === name)) {
+      R.saved = name;
+      renderDetail();
+      return;
+    }
     const note = $('#an-save-note');
     const ok = await ctx.saveLabels([...S.labels, { name, color: '#d1495b', spans: [[sp.run, sp.start, sp.end]] }], note);
     if (ok && R.sel && same(R.sel, sp)) { R.saved = name; renderDetail(); }
@@ -297,13 +313,13 @@ export function createAnomalies(ctx) {
     };
     if (d && d.b_status !== 'ok') {
       status.textContent = WHY[d.b_status] ?? d.b_status;
-      actions.append(btn('an-compute-b', R.running === 'b' ? 'Computing…' : 'Compute', 'b', R.running));
+      actions.append(btn('an-compute-b', R.running?.what === 'b' ? 'Computing…' : 'Compute', 'b', R.running));
       if (R.bError) actions.append(el('span', 'small an-error', `Failed: ${R.bError}`));
     } else if (d) {
       if (d.reason) status.textContent = d.reason;
       else if (!d.spans.length) status.textContent = 'No spans at this threshold.';
       if (d.c_status !== 'ok') {
-        actions.append(btn('an-compute-c', R.running === 'c' ? 'Computing…' : 'Compute depth profiles', 'c', R.running));
+        actions.append(btn('an-compute-c', R.running?.what === 'c' ? 'Computing…' : 'Compute depth profiles', 'c', R.running));
         if (R.cError) actions.append(el('span', 'small an-error', `Failed: ${R.cError}`));
       }
     }
@@ -314,5 +330,5 @@ export function createAnomalies(ctx) {
     S.anRows = d?.spans?.length ?? 0; // test hook
   }
 
-  return { shown, layerChanged, experimentOpened };
+  return { shown, layerChanged, experimentOpened, jobStatus };
 }

@@ -57,9 +57,14 @@ function field(labelText, input, cls) {
 // '{item}' with the prompts as items
 function atlasParts(s) {
   const items = (s.items ?? []).map((x) => x ?? '');
-  if (items.length && items.length === s.prompts.length && items[0] && s.prompts[0].includes(items[0])) {
-    const template = s.prompts[0].replace(items[0], '{item}');
-    if (s.prompts.every((p, i) => p === expand(template, items[i]))) return { template, items };
+  if (items.length && items.length === s.prompts.length && items[0]) {
+    const p0 = s.prompts[0], item0 = items[0];
+    let pos = p0.indexOf(item0);
+    while (pos !== -1) {
+      const template = p0.slice(0, pos) + '{item}' + p0.slice(pos + item0.length);
+      if (s.prompts.every((p, i) => p === expand(template, items[i]))) return { template, items };
+      pos = p0.indexOf(item0, pos + 1);
+    }
   }
   return { template: '{item}', items: [...s.prompts] };
 }

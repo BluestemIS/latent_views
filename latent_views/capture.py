@@ -46,10 +46,15 @@ def token_texts(tok, ids: list[int]) -> list[str]:
     emoji, many CJK characters) belongs to the token that completes it; the tokens before it get "" (decoding them
     alone would give the replacement character). The texts join to the decoded sequence."""
     out = []
+    prev_with_it: str | None = None
     for i in range(len(ids)):
         j = max(0, i - WINDOW)
-        before = tok.decode(ids[j:i]).rstrip(REPLACEMENT)  # an unfinished character at the end is not text yet
+        if j == 0 and prev_with_it is not None:
+            before = prev_with_it.rstrip(REPLACEMENT)
+        else:
+            before = tok.decode(ids[j:i]).rstrip(REPLACEMENT)  # an unfinished character at the end is not text yet
         with_it = tok.decode(ids[j:i + 1])
+        prev_with_it = with_it if j == 0 else None
         if with_it.startswith(before):
             text = with_it[len(before):]
         else:  # decoding is not prefix-stable here (rare): fall back to the token alone
@@ -110,13 +115,14 @@ def generate_batch(rt, texts: list[str], max_new_tokens: int, temperature: float
         try:
             pos = (mask.long().cumsum(-1) - 1).clamp_(min=0)
             out = model(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=True, logits_to_keep=1)
-            prefill = torch.stack(cur)  # [P, B, L, d]
+            prefill = torch.stack(cur).cpu()  # [P, B, L, d], offloaded off GPU immediately
+            cur[:] = [None] * P
             past, logits = out.past_key_values, out.logits[:, -1]
             next_pos = pos[:, -1:] + 1
             gen: list[list[int]] = [[] for _ in range(B)]
             probs: list[list[float]] = [[] for _ in range(B)]
             done = [False] * B
-            steps: list[torch.Tensor] = []  # per decode step [P, B, d]
+            steps: list[torch.Tensor] = []  # per decode step [P, B, d] on CPU
             for _ in range(max_new_tokens):
                 t, p = _sample(logits, temperature, generator)
                 t_l, p_l = t.tolist(), p.tolist()
@@ -135,7 +141,8 @@ def generate_batch(rt, texts: list[str], max_new_tokens: int, temperature: float
                 mask = torch.cat([mask, torch.ones_like(mask[:, :1])], 1)
                 out = model(input_ids=feed, attention_mask=mask, position_ids=next_pos, past_key_values=past,
                             use_cache=True)
-                steps.append(torch.stack(cur)[:, :, 0])
+                steps.append(torch.stack(cur)[:, :, 0].cpu())
+                cur[:] = [None] * P
                 past, logits = out.past_key_values, out.logits[:, -1]
                 next_pos = next_pos + 1
         finally:
@@ -148,7 +155,7 @@ def generate_batch(rt, texts: list[str], max_new_tokens: int, temperature: float
         for b in range(B):
             n, g = n_prompt[b], len(gen[b])
             st = torch.cat([prefill[:, b, L - n:], gen_states[:, b, :g]], 1)
-            caps.append(RunCapture(ids[b, L - n:].tolist() + gen[b], n, probs[b], st.cpu().numpy()))
+            caps.append(RunCapture(ids[b, L - n:].tolist() + gen[b], n, probs[b], st.numpy()))
         return caps
 
 
@@ -171,7 +178,8 @@ def capture_experiment(rt, store: Store, eid: str, progress: Callable[[int, int]
                     rows = [TokenRow(run, si, pi, k, i, i < cap.n_prompt, t, texts[i],
                                      float("nan") if i < cap.n_prompt else cap.probs[i - cap.n_prompt])
                             for i, t in enumerate(cap.token_ids)]
-                    w.append(rows, cap.states)
+                    w.append(rows, cap.states, flush=False)
+                w.flush()
                 progress(start + len(batch), total)
         finally:
             w.close()

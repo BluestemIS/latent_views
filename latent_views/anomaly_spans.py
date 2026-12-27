@@ -193,10 +193,13 @@ def span_list(ds: Dataset, b: dict, c: dict | None, percentile: float = 99.0, so
     for s in spans:
         rows, mem = s["rows"], s["members"]
         o = int(npr[s["run"]])
-        by_b = tb is not None and bool((peak[mem] >= tb).any())
-        by_c = tc is not None and cs is not None and bool((cs[mem] >= tc).any())
+        b_mem = mem[peak[mem] >= tb] if tb is not None else np.empty(0, np.int64)
+        c_mem = mem[cs[mem] >= tc] if (tc is not None and cs is not None) else np.empty(0, np.int64)
+        by_b = len(b_mem) > 0
+        by_c = len(c_mem) > 0
         bv = np.nanmax(peak[rows]) if np.isfinite(peak[rows]).any() else np.nan
-        zr = b["z"][b_idx[rows]]
+        bi = b_idx[rows]
+        zr = b["z"][bi[bi >= 0]]
         item = {"run": s["run"], "start": s["start"], "end": s["end"],
                 "text": "".join(t.text[r] for r in rows),
                 "by": "B+C" if by_b and by_c else ("C" if by_c and not by_b else "B"),
@@ -212,17 +215,20 @@ def span_list(ds: Dataset, b: dict, c: dict | None, percentile: float = 99.0, so
             ev = ent[rows]
             item["entropy"] = _fnum(np.nanmax(ev)) if np.isfinite(ev).any() else None
             item["sampled_not_top"] = bool(snt[rows].any())
-            cc = c_count[mem]
+            c_trust = c_mem if by_c else mem
+            cc = c_count[c_trust]
             item["c_count"] = int(np.nanmin(cc)) if np.isfinite(cc).any() else None
-            item["c_borrowed"] = bool(c_borrowed[mem].any())
+            item["c_borrowed"] = bool(c_borrowed[c_trust].any())
         sv = surpr[rows]
         item["surprisal"] = _fnum(np.nanmax(sv)) if np.isfinite(sv).any() else None
         item["loop"] = float(loops[s["run"]])
         kind_raw = bool(raw_set[t.set[rows[0]]]) if len(raw_set) else False
         item["leak"] = bool(kind_raw and any(t.text[r].strip() in TEMPLATE for r in mem))
-        item["count"] = int(count[rows].min())
-        item["borrowed"] = bool(borrowed[rows].any())
-        um = units[mem]
+        b_trust = b_mem if by_b else rows
+        bc = count[b_trust]
+        item["count"] = int(np.nanmin(bc)) if np.isfinite(bc).any() else None
+        item["borrowed"] = bool(borrowed[b_trust].any())
+        um = units[b_mem if by_b else mem]
         item["units"] = int(np.nanmin(um)) if np.isfinite(um).any() else None
         others = [r for r in by_group[run_group[s["run"]]] if r != s["run"]]
         if others:

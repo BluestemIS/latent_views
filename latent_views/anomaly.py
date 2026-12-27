@@ -21,7 +21,7 @@ import numpy as np
 import torch
 
 from latent_views import analysis
-from latent_views.anomaly_stats import loo_means, robust_z, stat_keys
+from latent_views.anomaly_stats import loo_means, robust_z, stat_keys, type_neighbors
 from latent_views.dataset import Dataset
 from latent_views.store import Store
 
@@ -76,7 +76,8 @@ def score_b(ds: Dataset, progress: Callable[[int, int], None] = lambda d, t: Non
     g = ds.generated()
     refs = {"all": g, "h1": g & h1, "h2": g & ~h1}
     vecs = _type_vecs(ds, types)
-    keys = {n: stat_keys(types, units, vecs, r) for n, r in refs.items()}
+    nbrs = type_neighbors(vecs)
+    keys = {n: stat_keys(types, units, vecs, r, neighbors=nbrs) for n, r in refs.items()}
     z = {n: np.full((len(gen), P), np.nan, np.float32) for n in refs}
     for k in range(P):
         Xn = torch.from_numpy(analysis.normalize(ds.layer(k))).to(analysis.DEVICE)

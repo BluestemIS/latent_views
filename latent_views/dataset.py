@@ -49,8 +49,8 @@ class Dataset:
         it done); pooled experiments must always be done."""
         spec, meta = _check(store, eid, "Experiment", require_done)
         specs, metas = [spec], [meta]
-        for pid in spec.pool:
-            if pid == eid or pid in spec.pool[:spec.pool.index(pid)]:
+        for i, pid in enumerate(spec.pool):
+            if pid == eid or pid in spec.pool[:i]:
                 raise DatasetError(f"Pooled experiment '{pid}' is listed twice.")
             ps, pm = _check(store, pid, "Pooled experiment")
             if ps.model != spec.model:

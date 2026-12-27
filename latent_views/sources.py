@@ -217,10 +217,12 @@ def _head_vectors(rt, u: np.ndarray, L: int) -> tuple[list[Node], dict[int, torc
     return nodes, V, u_t
 
 
-def _project(rt, cap, nodes: list[Node], V: dict[int, torch.Tensor], u_t: torch.Tensor) -> torch.Tensor:
+def _project(rt, cap, nodes: list[Node], V: dict[int, torch.Tensor], u_t: torch.Tensor,
+             acts: dict[Node, torch.Tensor] | None = None) -> torch.Tensor:
     """[T, len(nodes)] float32: each node's write to the residual stream along u, per position, in `nodes` order.
     An o_proj bias (none in Qwen3 or Qwen3.5) would add the same write at every position, which cancels in a share."""
-    acts = head_acts(rt, cap)
+    if acts is None:
+        acts = head_acts(rt, cap)
     cols, l_done = [], set()
     for n in nodes:
         if n.kind == "mlp":
@@ -269,20 +271,21 @@ def direct(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
         for i, run in enumerate(runs):
             rows = np.flatnonzero(t.run == run)
             rows = rows[np.argsort(t.pos[rows], kind="stable")]
-            ids = run_ids(ds, store, int(run))
+            ids = [int(x) for x in t.token_id[rows]]
             g, m = in_base[rows], in_mem[rows]
             c = forward(rt, ids, keep=True, positions=[len(ids) - 1])
-            proj = _project(rt, c, nodes, V, u_t)
+            acts = head_acts(rt, c)
+            proj = _project(rt, c, nodes, V, u_t, acts=acts)
             gm, mm = torch.from_numpy(g).to(rt.dev), torch.from_numpy(m).to(rt.dev)
             if g.any():
                 gen_sum += proj[gm].double().sum(0)
-                for n, x in head_acts(rt, c).items():
+                for n, x in acts.items():
                     if n.layer < L:
                         s = x[gm].double().sum(0)
                         act_sum[n] = s if act_sum[n] is None else act_sum[n] + s
             if m.any():
                 mem_sum += proj[mm].double().sum(0)
-            del c, proj
+            del c, proj, acts
             progress(i + 1, len(runs))
     n_mem, n_gen = len(used_mem), len(used_gen)
     node_shares = (mem_sum / n_mem - gen_sum / n_gen).cpu().numpy()
@@ -292,6 +295,9 @@ def direct(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
         return float(h[used_mem].mean(0, dtype=np.float64) @ u - h[used_gen].mean(0, dtype=np.float64) @ u)
 
     emb, F = centered(0), centered(L)
+    if F == 0:
+        raise FindingError(f"The sampled runs give this finding zero size at layer {L} (whole finding: "
+                           f"{F_all:.4g}), so direct shares cannot be expressed as fractions of it.")
     atlas = atlas_labels(rt)
     comps = [{"key": EMBEDDING, "kind": "embedding", "layer": -1, "share": emb}]
     comps += [{"key": n.key(), "kind": node_kind(rt, n), "layer": n.layer, "share": float(s)}
@@ -421,7 +427,7 @@ def ablate(rt, ds: Dataset, store: Store, eid: str, finding: Finding, members: n
         for i, run in enumerate(runs):
             r_rows = np.flatnonzero(t.run == run)
             r_rows = r_rows[np.argsort(t.pos[r_rows], kind="stable")]
-            ids = run_ids(ds, store, int(run))
+            ids = [int(x) for x in t.token_id[r_rows]]
             mm = torch.from_numpy(in_mem[r_rows]).to(rt.dev)
             nn = torch.from_numpy(in_non[r_rows]).to(rt.dev)
             for c0 in range(1, max(len(rows), 2), ABLATION_CHUNK):  # tested rows in chunks, the clean row first

@@ -94,18 +94,35 @@ def replay_experiment(rt, store: Store, source: str, eid: str,
 
     with rt.lock, torch.inference_mode():
         w = store.writer(eid)
+        pad_id = rt.tok.pad_token_id if rt.tok.pad_token_id is not None else 0
         handles = [rt.model.model.embed_tokens.register_forward_hook(hook(0))]
         handles += [layer.register_forward_hook(hook(l + 1)) for l, layer in enumerate(rt.layers)]
         try:
-            for done, (run, g) in enumerate(runs, 1):
-                ids = torch.tensor([t.token_id[g].tolist()], device=rt.dev)
-                rt.model(input_ids=ids, use_cache=False, logits_to_keep=1)
-                states = torch.stack(cur)[:, 0].cpu().numpy()  # [P, n, d] float16
-                rows = [TokenRow(run, int(t.set[i]), int(t.prompt[i]), int(t.sample[i]), int(t.pos[i]),
-                                 bool(t.is_prompt[i]), int(t.token_id[i]), t.text[i], float("nan")) for i in g]
-                w.append(rows, states)
-                progress(done, total)
+            for start in range(0, total, max(1, batch_size)):
+                batch = runs[start:start + max(1, batch_size)]
+                lens = [len(g) for _, g in batch]
+                L = max(lens)
+                B = len(batch)
+                ids = torch.full((B, L), pad_id, dtype=torch.long, device=rt.dev)
+                mask = torch.zeros((B, L), dtype=torch.long, device=rt.dev)
+                for b, (_, g) in enumerate(batch):
+                    n = len(g)
+                    ids[b, L - n:] = torch.from_numpy(t.token_id[g].astype(np.int64)).to(rt.dev)
+                    mask[b, L - n:] = 1
+                pos = (mask.cumsum(-1) - 1).clamp_(min=0)
+                rt.model(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=False, logits_to_keep=1)
+                stacked = torch.stack(cur).cpu()  # [P, B, L, d]
+                cur[:] = [None] * P
+                for b, (run, g) in enumerate(batch):
+                    n = len(g)
+                    states = stacked[:, b, L - n:].numpy()  # [P, n, d] float16
+                    rows = [TokenRow(run, int(t.set[i]), int(t.prompt[i]), int(t.sample[i]), int(t.pos[i]),
+                                     bool(t.is_prompt[i]), int(t.token_id[i]), t.text[i], float("nan")) for i in g]
+                    w.append(rows, states, flush=False)
+                w.flush()
+                progress(start + B, total)
         finally:
             for h in handles:
                 h.remove()
+            cur[:] = [None] * P
             w.close()

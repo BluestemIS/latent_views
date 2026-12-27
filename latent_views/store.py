@@ -144,7 +144,7 @@ class StateWriter:
         self._files = [open(d / "states" / f"L{k}.bin", "ab") for k in range(store.meta(eid)["n_points"])]
         self._n = store.meta(eid)["n_tokens"]
 
-    def append(self, rows: list[TokenRow], states: np.ndarray) -> None:
+    def append(self, rows: list[TokenRow], states: np.ndarray, flush: bool = True) -> None:
         if states.shape[:2] != (len(self._files), len(rows)) or states.dtype != np.float16:
             raise ValueError(f"states must be float16 [{len(self._files)}, {len(rows)}, d_model], got "
                              f"{states.dtype} {states.shape}")
@@ -154,11 +154,16 @@ class StateWriter:
                      is_prompt=bool(r.is_prompt), token_id=int(r.token_id),
                      prob=None if np.isnan(r.prob) else float(r.prob))
             self._tokens.write(json.dumps(d) + "\n")
-        self._tokens.flush()
         for k, f in enumerate(self._files):
             f.write(np.ascontiguousarray(states[k]).tobytes())
-            f.flush()
         self._n += len(rows)
+        if flush:
+            self.flush()
+
+    def flush(self) -> None:
+        self._tokens.flush()
+        for f in self._files:
+            f.flush()
         self._store._update_meta(self._eid, n_tokens=self._n)  # stays current if the process dies mid-capture
 
     def close(self) -> None:
@@ -209,7 +214,7 @@ class Store:
     def meta(self, eid: str) -> dict:
         return self._read(eid)["meta"]
 
-    def list(self) -> list[dict]:
+    def list(self, include_bytes: bool = True) -> list[dict]:
         out = []
         for d in sorted(p for p in self.root.iterdir() if p.is_dir() and (p / "experiment.json").exists()):
             try:
@@ -221,7 +226,8 @@ class Store:
             except (ValueError, KeyError, OSError):  # unreadable: still listed, so it can be deleted
                 row = dict(name=d.name, type=None, model=None, status="corrupt", n_tokens=0, created=None,
                            error="experiment.json is unreadable", replay_of=None)
-            out.append(dict(id=d.name, bytes=sum(f.stat().st_size for f in d.rglob("*") if f.is_file()), **row))
+            size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) if include_bytes else 0
+            out.append(dict(id=d.name, bytes=size, **row))
         return out
 
     def set_status(self, eid: str, status: Status, error: str | None = None) -> None:
@@ -229,7 +235,7 @@ class Store:
 
     def mark_interrupted(self) -> list[str]:
         ids = []
-        for e in self.list():
+        for e in self.list(include_bytes=False):
             if e["status"] != "running":
                 continue
             o = self.live_owner(e["id"])

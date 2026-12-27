@@ -95,7 +95,13 @@ def findings(ds, store, eid: str, layer: int, variant: str, k: int):
     name = ds.spec.name
     notes: list[str] = []
     wanted = []  # (kind, name, kwargs, tag)
-    for s in (ds.sets[:1] if len(ds.sets) == 2 else ds.sets):
+    set_list = ds.sets[:1] if len(ds.sets) == 2 else ds.sets
+    seen_set_names: set[str] = set()
+    for s in set_list:
+        if s.name in seen_set_names:
+            notes.append(f"set '{s.name}' skipped: more than one set shares this name.")
+            continue
+        seen_set_names.add(s.name)
         wanted.append(("set", s.name, {}, None))
     for lab in ds.labels:
         wanted.append(("label", lab.get("name"), {}, None))

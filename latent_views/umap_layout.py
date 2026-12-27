@@ -1,7 +1,7 @@
 """3-D UMAP layouts of the map's points, one per layer, chained so that positions stay continuous across layers.
 
 Per mode (token, run), over the same points as the PCA view (analysis._points): the layer's states are normalized and
-reduced to 50 dimensions (as discovery does), then laid out with UMAP. Layer 0 starts from the spectral layout; layer
+reduced to 64 dimensions (as discovery does), then laid out with UMAP. Layer 0 starts from the spectral layout; layer
 k starts from layer k-1's final (aligned) layout, and each result is aligned onto the previous layer by a Procrustes
 fit (rotation or reflection, one shift; no scale, which would compound down the chain) and then rescaled to layer 0's
 RMS spread about its centroid, so every layer fills the view alike. One center and scale cover all layers, so the camera does not

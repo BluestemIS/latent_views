@@ -175,8 +175,10 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     # ---- helpers ----------------------------------------------------------------------------------------------
 
     def known(eid: str) -> str:
-        """eid if it is an experiment in the store's listing, else 404 (no other path is ever touched)."""
-        if eid not in {p.name for p in store.root.iterdir() if (p / "experiment.json").is_file()}:
+        """eid if it is an experiment in the store, else 404 (no path outside store.root is ever touched)."""
+        if not eid or eid in (".", "..") or "/" in eid or "\\" in eid or "\x00" in eid:
+            raise HTTPException(404, f"There is no experiment '{eid}'.")
+        if not (store.root / eid / "experiment.json").is_file():
             raise HTTPException(404, f"There is no experiment '{eid}'.")
         return eid
 
@@ -363,7 +365,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
         if spec.model in MODELS and spec.model != rt.name:
             errs.append(f"This server runs {rt.name}, not {spec.model}; restart it with --model {spec.model} to "
                         f"use that model.")
-        rows = {e["id"]: e for e in store.list()}
+        rows = {e["id"]: e for e in store.list(include_bytes=False)}
         for i, pid in enumerate(spec.pool):
             e = rows.get(pid)
             if pid in spec.pool[:i]:
@@ -456,7 +458,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     @app.get("/api/experiments/{eid}/replays")
     def replays(eid: str):
         known(eid)
-        rows = [e for e in store.list() if e["replay_of"] == eid]
+        rows = [e for e in store.list(include_bytes=False) if e["replay_of"] == eid]
         return [{"id": e["id"], "model": e["model"], "status": e["status"], "n_tokens": e["n_tokens"]}
                 for e in sorted(rows, key=lambda e: (e["created"] or "", e["id"]), reverse=True)]
 
@@ -504,6 +506,9 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             datasets.clear()
             directions.clear()
             discovery_cache.clear()
+            similarity_cache.clear()
+            comparison_cache.clear()
+            stale_memo.clear()
         return {"deleted": eid}
 
     @app.get("/api/job")
@@ -600,7 +605,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             unit, mid = d
             src = int(t.source[rows[0]])  # a run's rows are contiguous, in one source
             start = int(np.searchsorted(t.source, src))
-            X = store.layer(ds.sources[src], layer)[rows[0] - start:rows[-1] - start + 1]
+            X = store.layer(ds.sources[src], layer)[rows - start]
             proj = X.astype(np.float32) @ unit - mid
             for d, p in zip(out, proj.tolist()):
                 d["proj"] = p
@@ -824,7 +829,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
     def get_similarity(eid: str, layer: int, variant: str = "token", k: int = 8, other: str | None = None):
         """The findings of the experiment at a layer (and of `other`, if given) with their direction cosines,
         within-experiment overlap and the surprising pairs (similarity.compare)."""
-        ds = dataset(eid)
+        require_done(eid)
         if variant not in VARIANTS:
             raise HTTPException(400, f"variant is token or smooth (got '{variant}').")
         P = meta(eid)["n_points"]
@@ -853,7 +858,6 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             if set(spec_a.pool) & set(spec_b.pool):
                 raise HTTPException(400, "The two experiments pool a common experiment, so their findings overlap and "
                                          "cannot be compared.")
-            ds_b = dataset(other)
         key = (eid, other, layer, variant, k)
 
         def mtime(path: Path):
@@ -869,6 +873,9 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             hit = similarity_cache.get(key)
         if hit is not None and hit[0] == sig:
             return hit[1]
+        ds = fresh(eid)  # use fresh Dataset instances because similarity.compare calls .layer()
+        if other is not None:
+            ds_b = fresh(other)
         try:
             doc = jsonable(similarity.compare(store, (ds, eid), (ds_b, other) if ds_b is not None else None,
                                               layer, variant, k))
@@ -910,7 +917,7 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             if not paths[e].is_file():
                 raise HTTPException(400, f"The {role} experiment '{e}' has no discovery for {variant}, k {k}; run "
                                          "discovery there first.")
-        ds_rep, ds_src = dataset(replay), dataset(eid)
+        ds_rep, ds_src = fresh(replay), fresh(eid)  # fresh instances: compare_clusters calls .layer()
         key = (eid, replay, layer, variant, k)
         while True:  # single flight: identical cold requests share one compute
             sig = tuple(p.stat().st_mtime_ns for p in paths.values())
@@ -955,7 +962,8 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
                 comparison_flights.pop(key, None)
             flight.set()
 
-    stale_memo: dict = {}
+    stale_memo: OrderedDict = OrderedDict()
+    STALE_MEMO_MAX = 256
 
     @app.get("/api/experiments/{eid}/sources")
     def list_sources(eid: str):
@@ -974,18 +982,27 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             try:
                 doc = json.loads(p.read_text())
                 f = sources.Finding.from_dict(doc["finding"])
+                pmtime = p.stat().st_mtime_ns
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            memo = stale_memo.get((eid, key))
-            if memo and memo[0] == (sig, p.stat().st_mtime_ns):
-                stale = memo[1]
-            else:
+            with state:
+                memo = stale_memo.get((eid, key))
+                if memo and memo[0] == (sig, pmtime):
+                    stale = memo[1]
+                    stale_memo.move_to_end((eid, key))
+                else:
+                    memo = None
+            if memo is None:
                 try:
                     current, _ = sources.resolve(ds, store, eid, f.kind, f.layer, f.name, f.variant, f.k, f.cluster)
                     stale = current.key() != key or current.to_dict() != doc["finding"]
                 except sources.FindingError:
                     stale = True
-                stale_memo[(eid, key)] = ((sig, p.stat().st_mtime_ns), stale)
+                with state:
+                    stale_memo[(eid, key)] = ((sig, pmtime), stale)
+                    stale_memo.move_to_end((eid, key))
+                    while len(stale_memo) > STALE_MEMO_MAX:
+                        stale_memo.popitem(last=False)
             out.append({"key": key, "finding": doc["finding"], "has_ablation": "F_clean" in doc, "stale": stale})
         return out
 
@@ -1018,7 +1035,24 @@ def make_app(rt, store: Store, jobs: Jobs | None = None) -> FastAPI:
             errs.append("Label names must be unique; duplicated: " + ", ".join(f"'{n}'" for n in dupes) + ".")
         if errs:
             raise HTTPException(400, errs)
-        out = [{"name": lab.name, "color": lab.color, "spans": [list(s) for s in lab.spans]} for lab in labels]
+        def merge_spans(spans: list[tuple[int, int, int]]) -> list[list[int]]:
+            by_run: dict[int, list[tuple[int, int]]] = {}
+            for run, s0, s1 in spans:
+                by_run.setdefault(run, []).append((s0, s1))
+            merged: list[list[int]] = []
+            for run in sorted(by_run):
+                intervals = sorted(by_run[run])
+                cur_s, cur_e = intervals[0]
+                for s0, s1 in intervals[1:]:
+                    if s0 <= cur_e + 1:
+                        cur_e = max(cur_e, s1)
+                    else:
+                        merged.append([run, cur_s, cur_e])
+                        cur_s, cur_e = s0, s1
+                merged.append([run, cur_s, cur_e])
+            return merged
+
+        out = [{"name": lab.name, "color": lab.color, "spans": merge_spans(lab.spans)} for lab in labels]
         with state:  # only the label scores depend on the labels: views and set scores stay
             store.save_labels(eid, out)
             gens[eid] = gens.get(eid, 0) + 1

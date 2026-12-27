@@ -43,22 +43,26 @@ class Jobs:
     def __init__(self, rt, store: Store):
         self.rt, self.store = rt, store
         self._guard = threading.Lock()  # makes the busy check and the start one step
+        self._status_lock = threading.Lock()  # prevents torn reads/writes of _status
         self._thread: threading.Thread | None = None
         self._status = dict(eid=None, stage=None, done=0, total=0, error=None)
         self._spec: ExperimentSpec | None = None
 
     @property
     def busy(self) -> bool:
-        return self._status["stage"] is not None  # the thread clears it as its last step
+        with self._status_lock:
+            return self._status["stage"] is not None  # the thread clears it as its last step
 
     def status(self) -> dict:
         """{"eid", "stage" (None when idle), "done", "total" (progress within the stage), "error" (the last job's
         error, or None)}. After a job ends, eid and error stay until the next one starts."""
-        return dict(self._status)
+        with self._status_lock:
+            return dict(self._status)
 
     def running(self) -> tuple[str | None, ExperimentSpec | None]:
         """(eid, spec) of the running job, or (None, None)."""
-        return (self._status["eid"], self._spec) if self.busy else (None, None)
+        with self._status_lock:
+            return (self._status["eid"], self._spec) if self._status["stage"] is not None else (None, None)
 
     def start(self, spec: ExperimentSpec) -> str:
         """Create the experiment and run capture, analysis and (discovery experiments) discovery. Status `done` is
@@ -140,30 +144,36 @@ class Jobs:
             self.store.delete(eid)
 
     def _check_idle(self) -> None:
-        if self.busy:
-            raise JobBusy(f"A job is already running (experiment '{self._status['eid']}', "
-                          f"{self._status['stage']}). Wait for it to finish.")
+        s = self.status()
+        if s["stage"] is not None:
+            raise JobBusy(f"A job is already running (experiment '{s['eid']}', "
+                          f"{s['stage']}). Wait for it to finish.")
 
     def _launch(self, eid: str, spec: ExperimentSpec, first: Stage, body: Callable[[], None]) -> None:
         self._spec = spec
-        self._status = dict(eid=eid, stage=first, done=0, total=0, error=None)  # busy from here on
+        with self._status_lock:
+            self._status = dict(eid=eid, stage=first, done=0, total=0, error=None)  # busy from here on
 
         def run():
             try:
                 with self.rt.lock:
                     body()
             except Exception as e:  # reported through status(); the experiment's status is set by body
-                self._status["error"] = str(e) or type(e).__name__
+                with self._status_lock:
+                    self._status = {**self._status, "error": str(e) or type(e).__name__}
             finally:
-                self._status["stage"] = None
+                with self._status_lock:
+                    self._status = {**self._status, "stage": None}
         self._thread = threading.Thread(target=run, daemon=True, name=f"latent_views job {eid}")
         self._thread.start()
 
     def _stage(self, stage: Stage) -> Callable[[int, int], None]:
-        self._status.update(stage=stage, done=0, total=0)
+        with self._status_lock:
+            self._status = {**self._status, "stage": stage, "done": 0, "total": 0}
 
         def progress(done: int, total: int) -> None:
-            self._status.update(done=done, total=total)
+            with self._status_lock:
+                self._status = {**self._status, "done": done, "total": total}
         return progress
 
     def _full(self, eid: str, spec: ExperimentSpec, replay_of: str | None = None) -> None:

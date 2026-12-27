@@ -109,13 +109,22 @@ def _kmeans(X: torch.Tensor, k: int, seed: int, iters: int = 50) -> torch.Tensor
     trials = 2 + int(math.log(k))  # greedy k-means++ (as scikit-learn): keep the best of a few sampled candidates
     idx = [int(rng.integers(n))]
     dmin = dist(X[idx])[:, 0]
+    gen_t = torch.Generator(device=X.device).manual_seed(seed) if X.is_cuda else None
     for _ in range(1, k):
-        p = dmin.double().cpu().numpy()
-        s = p.sum()
-        cand = rng.choice(n, trials, p=p / s) if s > 0 else rng.integers(n, size=trials)
-        D = torch.minimum(dmin[:, None], dist(X[torch.from_numpy(cand).to(X.device)]))
+        if gen_t is not None:
+            s = dmin.sum()
+            if s > 0:
+                cand_t = torch.multinomial(dmin.double(), trials, replacement=True, generator=gen_t)
+            else:
+                cand_t = torch.from_numpy(rng.integers(n, size=trials)).to(X.device)
+        else:
+            p = dmin.double().numpy()
+            s = p.sum()
+            cand = rng.choice(n, trials, p=p / s) if s > 0 else rng.integers(n, size=trials)
+            cand_t = torch.from_numpy(cand)
+        D = torch.minimum(dmin[:, None], dist(X[cand_t]))
         best = int(D.sum(0).argmin())
-        idx.append(int(cand[best]))
+        idx.append(int(cand_t[best]))
         dmin = D[:, best]
     C = X[idx].clone()
     lab = prev = None
@@ -286,7 +295,7 @@ def retag(doc: dict, ds: Dataset) -> bool:
 
 
 def describe(members: np.ndarray, ds: Dataset, X: np.ndarray, center: np.ndarray, k_passages: int = 8,
-             ctx: int = 12) -> dict:
+             ctx: int = 12, _run_rows: dict[int, np.ndarray] | None = None) -> dict:
     """{"top_tokens": [[text, lift, count]], "passages": [...]} for a cluster of token rows.
 
     top_tokens: 15 tokens occurring at least 3 times in the cluster, with their lift (frequency among the members /
@@ -318,13 +327,21 @@ def describe(members: np.ndarray, ds: Dataset, X: np.ndarray, center: np.ndarray
 
     d = np.linalg.norm(np.asarray(X[members], np.float64) - np.asarray(center, np.float64), axis=1)
     passages = []
+    if _run_rows is None:
+        _run_rows = {}
     for r in members[np.argsort(d, kind="stable")[:k_passages]]:
-        rows = np.flatnonzero(t.run == t.run[r])
-        rows = rows[np.argsort(t.pos[rows], kind="stable")]
-        i = int(np.flatnonzero(rows == r)[0])
+        run_id = int(t.run[r])
+        rows = _run_rows.get(run_id)
+        if rows is None:
+            rows = np.flatnonzero(t.run == run_id)
+            rows = rows[np.argsort(t.pos[rows], kind="stable")]
+            _run_rows[run_id] = rows
+        i = int(np.searchsorted(t.pos[rows], t.pos[r]))
+        while i < len(rows) and rows[i] != r:
+            i += 1
         lo = max(0, i - ctx)
         win = rows[lo:i + ctx + 1]
-        passages.append({"run": int(t.run[r]), "pos": int(t.pos[r]), "at": i - lo,
+        passages.append({"run": run_id, "pos": int(t.pos[r]), "at": i - lo,
                          "tokens": [t.text[j] for j in win], "hit": inside[win].tolist()})
     return {"top_tokens": top, "passages": passages}
 
@@ -345,7 +362,7 @@ def _atlas_dataset(ds: Dataset, store: Store, eid: str, atlas_eid: str | None) -
     than eid itself (None when there is none, or when its readout points do not match ds)."""
     explicit = atlas_eid is not None
     if not explicit:
-        cands = [e for e in store.list() if e["type"] == "atlas" and e["status"] == "done"
+        cands = [e for e in store.list(include_bytes=False) if e["type"] == "atlas" and e["status"] == "done"
                  and e["model"] == ds.spec.model and e["id"] != eid]
         if not cands:
             return None
@@ -387,6 +404,7 @@ def discover(ds: Dataset, store: Store, eid: str, ks: tuple[int, ...] = (8, 16, 
     label_masks = {lab["name"]: ds.label_mask(lab) for lab in ds.labels}
     found: dict[int, list[list[Cluster]]] = {k: [] for k in ks}
     docs: dict[int, list[list[dict]]] = {k: [] for k in ks}
+    run_rows_cache: dict[int, np.ndarray] = {}
     for L in range(ds.n_points):
         X = ds.layer(L)[rows]
         if variant == "smooth":
@@ -410,7 +428,7 @@ def discover(ds: Dataset, store: Store, eid: str, ks: tuple[int, ...] = (8, 16, 
                          labels={n: float(mask[m].mean()) for n, mask in label_masks.items()}, members=m)
                 if c.stable:
                     d.update(_spread_fields(spread(m, groups, t.run, t.pos, t.set, base=rows)))
-                    d.update(describe(m, ds, Rfull, R[local].mean(0)))
+                    d.update(describe(m, ds, Rfull, R[local].mean(0), _run_rows=run_rows_cache))
                     d["nearest_atlas"] = nearest_atlas(N[local].mean(0, dtype=np.float64), centers)
                 clusters.append(replace(c, members=m))
                 dicts.append(d)

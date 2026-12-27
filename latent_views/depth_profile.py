@@ -44,6 +44,9 @@ def _final_logits(rt, h: torch.Tensor) -> torch.Tensor:
     """[N, D] -> [N, V] float32 logits through the final RMSNorm and unembedding (as logit_lens.lens.final_logits)."""
     x = h.float()
     x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + rt.final_eps()) * rt.final_gain()
+    if hasattr(rt, "unembed"):
+        U = rt.unembed()
+        return (x.to(U.dtype) @ U.T).float()
     return rt.vocab_scores(x)
 
 
@@ -165,6 +168,7 @@ def score_c(rt, ds: Dataset, lens: Lens, progress: Callable[[int, int], None] = 
     with rt.lock, torch.no_grad():
         for done, k in enumerate(range(P - 1, -1, -1)):
             cur = ds.layer(k)[dec]
+            ds._cache = None  # don't hold the full layer matrix alongside prev and cur
             nrm = np.linalg.norm(cur, axis=1).astype(np.float64)
             out["norm"][:, k] = np.clip(nrm, -Z_CLIP, Z_CLIP)
             if k >= 1:
@@ -176,17 +180,24 @@ def score_c(rt, ds: Dataset, lens: Lens, progress: Callable[[int, int], None] = 
                 if k >= 1:   # step k is point k -> k + 1
                     z_step = _nanmax(z_step, _z(st, keys, units, ref))
             prev = cur
+            top1_parts, p_parts, ent_parts, rank_parts = [], [], [], []
+            final_all = None
+            if k < P - 1:
+                final_all = torch.from_numpy(out["top1"][:, P - 1].astype(np.int64)).to(rt.dev)
             for i in range(0, n, batch):
                 h = torch.from_numpy(cur[i:i + batch]).to(rt.dev)
-                final = None
-                if k < P - 1:
-                    final = torch.from_numpy(out["top1"][i:i + batch, P - 1].astype(np.int64)).to(rt.dev)
+                final = None if final_all is None else final_all[i:i + batch]
                 top1, p, ent, rank = _readout(lens, h, k, final)
-                out["top1"][i:i + batch, k] = top1.cpu().numpy()
-                out["top1_p"][i:i + batch, k] = p.cpu().numpy()
-                out["entropy"][i:i + batch, k] = ent.cpu().numpy()
+                top1_parts.append(top1)
+                p_parts.append(p)
+                ent_parts.append(ent)
                 if rank is not None:
-                    final_rank[i:i + batch, k] = rank.cpu().numpy()
+                    rank_parts.append(rank)
+            out["top1"][:, k] = torch.cat(top1_parts).cpu().numpy()
+            out["top1_p"][:, k] = torch.cat(p_parts).cpu().numpy()
+            out["entropy"][:, k] = torch.cat(ent_parts).cpu().numpy()
+            if rank_parts:
+                final_rank[:, k] = torch.cat(rank_parts).cpu().numpy()
             progress(done + 1, P)
     settle, flips = settle_and_flips(out["top1"], final_rank)
     z_settle = _z(settle, keys, units, ref)

@@ -51,17 +51,42 @@ def _rare(unit_counts: Counter) -> bool:
     return _worst_case(unit_counts) < MIN_COUNT or units - 1 < MIN_UNITS
 
 
+def type_neighbors(type_vecs: dict[int, np.ndarray], min_cos: float = NEIGHBOR_MIN_COS) -> dict[int, list[int]]:
+    """Per token type id with non-zero vector, its neighbor type ids with cosine >= min_cos, nearest first.
+    Computed with one matrix multiply instead of pairwise Python dot products."""
+    ids = []
+    rows = []
+    for t, v in type_vecs.items():
+        a = np.asarray(v, np.float32)
+        n = float(np.linalg.norm(a))
+        if n > 0:
+            ids.append(int(t))
+            rows.append(a / n)
+    if len(ids) < 2:
+        return {}
+    M = np.stack(rows)
+    sim = M @ M.T
+    np.fill_diagonal(sim, -np.inf)
+    out: dict[int, list[int]] = {}
+    for i, t in enumerate(ids):
+        js = np.flatnonzero(sim[i] >= min_cos)
+        if len(js):
+            order = js[np.argsort(-sim[i, js], kind="stable")]
+            out[t] = [ids[int(j)] for j in order]
+    return out
+
+
 def stat_keys(types: np.ndarray, units: np.ndarray, type_vecs: dict[int, np.ndarray],
-              ref: np.ndarray | None = None) -> StatKeys:
+              ref: np.ndarray | None = None, neighbors: dict[int, list[int]] | None = None) -> StatKeys:
     types = np.asarray(types); units = np.asarray(units)
     ref = np.ones(len(types), bool) if ref is None else np.asarray(ref, bool)
     per_type: dict[int, Counter] = {int(t): Counter() for t in np.unique(types)}
     for t, u in zip(types[ref].tolist(), units[ref].tolist()):
         per_type[t][u] += 1
 
-    ids = [t for t in per_type if t in type_vecs]
-    unit_vecs = {t: np.asarray(type_vecs[t], float) for t in ids}
-    unit_vecs = {t: v / n for t, v in unit_vecs.items() if (n := np.linalg.norm(v)) > 0}
+    if neighbors is None:
+        sub_vecs = {t: type_vecs[t] for t in per_type if t in type_vecs}
+        neighbors = type_neighbors(sub_vecs)
     parent = {t: t for t in per_type}
     rare_merged: set[int] = set()
 
@@ -72,13 +97,12 @@ def stat_keys(types: np.ndarray, units: np.ndarray, type_vecs: dict[int, np.ndar
         return t
 
     for t, counts in per_type.items():
-        if not _rare(counts) or t not in unit_vecs:
+        if not _rare(counts):
             continue
-        cands = sorted(((float(unit_vecs[t] @ unit_vecs[o]), o) for o in unit_vecs if o != t), reverse=True)
-        cands = [(c, o) for c, o in cands if c >= NEIGHBOR_MIN_COS]
+        cands = [o for o in neighbors.get(t, ()) if o in per_type and o != t]
         merged = Counter(counts)
         used = []
-        for _, o in cands:
+        for o in cands:
             if not _rare(merged):
                 break
             merged.update(per_type[o])

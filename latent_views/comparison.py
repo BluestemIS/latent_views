@@ -6,7 +6,7 @@ from typing import Iterable
 
 import numpy as np
 
-from .analysis import separability
+from .analysis import MAX_ROWS, _balanced_acc, _diff_means, _held_groups, _subsample, separability
 from .dataset import Dataset
 from .discovery import overlap
 
@@ -58,23 +58,84 @@ def best_match(members: np.ndarray, layers: list[list[dict]]) -> dict | None:
     return _Index(layers, _extent(layers, members)).best(members)
 
 
-def _readable_many(ds: Dataset, members_list: list[np.ndarray], layers: Iterable[int] | None) -> list[dict]:
-    """readable() for several member sets, each layer loaded once. Layer 0 (the embedding: one vector per token id, so
-    a cluster of a few words is "readable" there for free) is not swept unless asked for."""
+def _readable_many(ds: Dataset, members_list: list[np.ndarray], layers: Iterable[int] | None,
+                   splits: int = 10, seed: int = 0, max_rows: int = MAX_ROWS) -> list[dict]:
+    """readable() for several member sets, each layer loaded once and batched into one float64 matmul per layer.
+    Layer 0 (the embedding: one vector per token id, so a cluster of a few words is "readable" there for free) is not
+    swept unless asked for."""
     if not members_list:
         return []
     gen = np.flatnonzero(ds.generated())
-    groups = ds.holdout_of_row()[gen]
-    ys = [_mask(m, len(ds.tokens))[gen] for m in members_list]
+    groups_all = ds.holdout_of_row()[gen]
+    n_tok = len(ds.tokens)
+    # Precompute splits and subsampling per member set once (independent of layer)
+    plans: list[dict | None] = []
     out = [{"layer": None, "acc": None, "control": None, "reason": None} for _ in members_list]
+    for best, m in zip(out, members_list):
+        y = _mask(m, n_tok)[gen]
+        rng = np.random.default_rng(seed)
+        idx = _subsample(y, max_rows, rng)
+        yi, gi = y[idx], groups_all[idx]
+        pos_g, neg_g = np.unique(gi[yi]), np.unique(gi[~yi])
+        if len(pos_g) < 2 or len(neg_g) < 2:
+            best["reason"] = (f"needs at least 2 groups (prompts or items) in each class to hold one out; "
+                              f"has {len(pos_g)} and {len(neg_g)}")
+            plans.append(None)
+            continue
+        held = []
+        for _ in range(splits * 5):
+            if len(held) == splits:
+                break
+            te = np.isin(gi, _held_groups(pos_g, neg_g, rng))
+            tr = ~te
+            if yi[tr].any() and (~yi[tr]).any() and yi[te].any() and (~yi[te]).any():
+                held.append(te)
+        if not held:
+            best["reason"] = "no held-out split leaves both classes in training and in test"
+            plans.append(None)
+            continue
+        S = len(held)
+        TE = np.stack(held, 1)
+        Y = np.repeat(yi[:, None], 2 * S, 1)
+        for j in range(S):
+            tr = np.flatnonzero(~TE[:, j])
+            Y[tr, S + j] = yi[tr][rng.permutation(len(tr))]
+        TR = np.concatenate([~TE, ~TE], 1)
+        plans.append({"idx": idx, "y": yi, "TE": TE, "Y": Y, "TR": TR, "S": S,
+                      "full": len(idx) == len(gen) and np.array_equal(idx, np.arange(len(gen)))})
+
+    full_ids = [i for i, p in enumerate(plans) if p is not None and p["full"]]
+    sub_ids = [i for i, p in enumerate(plans) if p is not None and not p["full"]]
+    if full_ids:
+        Y_full = np.concatenate([plans[i]["Y"] for i in full_ids], axis=1)
+        TR_full = np.concatenate([plans[i]["TR"] for i in full_ids], axis=1)
+        offsets_full = []
+        c = 0
+        for i in full_ids:
+            w = 2 * plans[i]["S"]
+            offsets_full.append((i, c, c + w))
+            c += w
+
     for L in (range(1, ds.n_points) if layers is None else layers):
         X = ds.layer(L)[gen]
-        for best, y in zip(out, ys):
-            r = separability(X, y, groups, method="diff_means")
-            if r["acc"] is None:
-                best["reason"] = best["reason"] or r.get("reason")
-            elif best["acc"] is None or r["acc"] > best["acc"]:
-                best.update(layer=L, acc=r["acc"], control=r["control"])
+        if full_ids:
+            pred_full = _diff_means(X, Y_full, TR_full)
+            for i, c0, c1 in offsets_full:
+                p = plans[i]
+                S, TE, yi = p["S"], p["TE"], p["y"]
+                pr = pred_full[:, c0:c1]
+                acc = float(np.mean([_balanced_acc(pr[TE[:, j], j], yi[TE[:, j]]) for j in range(S)]))
+                ctrl = float(np.mean([_balanced_acc(pr[TE[:, j], S + j], yi[TE[:, j]]) for j in range(S)]))
+                if out[i]["acc"] is None or acc > out[i]["acc"]:
+                    out[i].update(layer=L, acc=acc, control=ctrl)
+        for i in sub_ids:
+            p = plans[i]
+            S, TE, yi = p["S"], p["TE"], p["y"]
+            pr = _diff_means(X[p["idx"]], p["Y"], p["TR"])
+            acc = float(np.mean([_balanced_acc(pr[TE[:, j], j], yi[TE[:, j]]) for j in range(S)]))
+            ctrl = float(np.mean([_balanced_acc(pr[TE[:, j], S + j], yi[TE[:, j]]) for j in range(S)]))
+            if out[i]["acc"] is None or acc > out[i]["acc"]:
+                out[i].update(layer=L, acc=acc, control=ctrl)
     for best in out:
         if best["acc"] is not None:
             best["reason"] = None

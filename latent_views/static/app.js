@@ -634,7 +634,7 @@ const umapUsable = () => Boolean(S.info?.umap || (S.detail && Object.values(S.de
 // points the mode has, from the experiment's runs (generated tokens only)
 function modePoints() {
   const runs = S.detail?.runs || [];
-  return S.mode === 'run' ? runs.length : runs.reduce((n, r) => n + r.n_generated, 0);
+  return S.mode === 'run' ? runs.filter((r) => r.n_generated > 0).length : runs.reduce((n, r) => n + r.n_generated, 0);
 }
 
 function renderUmap() {
@@ -1181,6 +1181,7 @@ async function pollOnce() {
   form.jobChanged(busy);
   tabs.jobStatus(s);
   sources.jobStatus(s);
+  anomalies.jobStatus(s);
   if (!busy && (wasBusy || S.pending)) {
     wasBusy = false;
     await loadExperiments().catch(() => {});
