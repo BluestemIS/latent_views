@@ -14,7 +14,7 @@ It answers three kinds of question:
   survive a stability check, follow them through depth, and tag each as a word class, a topic, a mode (a way
   of writing) or mixed.
 
-It is a companion to [`../llm_tools`](../llm_tools/README.md), which explains single predictions on fixed texts
+It is a companion to [`llm_tools`](https://github.com/BluestemIS/llm_tools), which explains single predictions on fixed texts
 (logit lens, head atlas, probes, SAE features, …). None of those record states along a generation or lay many
 concepts out as a map. latent_views uses the same models and the same loader (`llm_common`), and does not repeat
 what those tools do.
@@ -41,8 +41,9 @@ what those tools do.
 - An NVIDIA GPU with CUDA. Everything here was measured on an RTX 5070 Ti (16 GB). With the 2B model the server holds about 3.9 GB of GPU
   memory idle and peaked at 4.7 GB during the persona capture.
 - Python 3.13 or later and [uv](https://docs.astral.sh/uv/).
-- The `llm_tools` checkout next to this one (`../llm_tools`): `llm_common` is a path dependency and pins torch and
-  transformers.
+- A checkout of [`llm_tools`](https://github.com/BluestemIS/llm_tools) next to this one (`../llm_tools`): `llm_common` is a path
+  dependency and pins torch and transformers. From this directory:
+  `git clone https://github.com/BluestemIS/llm_tools.git ../llm_tools`
 - The models in the Hugging Face cache (the same ones `llm_tools` uses).
 - **Do not install `flash-linear-attention` or `causal-conv1d`.** `llm_common` refuses to start with them.
 
